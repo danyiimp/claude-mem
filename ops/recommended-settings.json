@@ -1,0 +1,7 @@
+{
+  "CLAUDE_MEM_SKIP_TOOLS": "ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion,Read,Grep,Glob,Bash",
+  "CLAUDE_MEM_MAX_CONCURRENT_AGENTS": "2",
+  "CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED": "false",
+  "CLAUDE_MEM_TRANSCRIPTS_ENABLED": "false",
+  "CLAUDE_MEM_CODEX_TRANSCRIPT_INGESTION": "false"
+}
