@@ -1,21 +1,65 @@
 # Load the packaged controls and handlers without requiring a foreground agent.
 # Use a fresh PowerShell process for each case. No browser or global input.
-param([string]$Client, [string]$Layout, [string]$Action)
+param([string]$Client, [string]$Layout, [string]$Action, [switch]$FocusRecap, [switch]$Handshake, [string]$FrameSeen)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore
 # Hosted runners can lack a hardware compositor. Keep the real window and
 # routed events but use WPF's software renderer in this test process.
 [Windows.Media.RenderOptions]::ProcessRenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
 $panel = Join-Path $PSScriptRoot '..\..\plugin\skills\2026\scripts\windows-panel.ps1'
-[Console]::WriteLine("Loading $Client $Layout $Action")
-$ready = . $panel -Client $Client -Layout $Layout -CheckLayout -Headline 'Wrapped' -Summary '12 memories'
+if (!$Handshake) { [Console]::WriteLine("Loading $Client $Layout $Action") }
+$ready = . $panel -Client $Client -Layout $Layout -CheckLayout -FocusRecap:$FocusRecap -ConfirmStart:$Handshake -Headline 'Wrapped' -Summary '12 memories'
 $window.Width = 738
 $window.Height = $ui.Card.Height
 try {
+    if ($Handshake) {
+        # This test window never owns desktop focus. Supply foreground states
+        # only to the packaged writer on an actual WPF ContentRendered event.
+        $window.Topmost = $false
+        if ($window.ShowActivated) { throw 'Test panel would activate' }
+        $window.Left = -32000
+        $window.Top = -32000
+        $loop = [Windows.Threading.DispatcherFrame]::new()
+        $deadline = [Windows.Threading.DispatcherTimer]::new()
+        $deadline.Interval = [TimeSpan]::FromSeconds(8)
+        $deadline.Add_Tick({ $loop.Continue = $false })
+        $window.Add_ContentRendered({
+            Confirm-WrappedRender $false
+            if ($display.Shown) { throw 'Background frame was counted' }
+            Confirm-WrappedRender $true
+            Confirm-WrappedRender $true
+            $loop.Continue = $false
+        })
+        $deadline.Start()
+        $window.Show()
+        [Windows.Threading.Dispatcher]::PushFrame($loop)
+        $deadline.Stop()
+        if (!$display.Shown) { throw 'No rendered frame' }
+        if ($window.IsActive) { throw 'Panel took focus' }
+        # The parent must observe the frame before exit can flush stdout.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($FrameSeen) -and $watch.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 10 }
+        if (![IO.File]::Exists($FrameSeen)) { throw 'Parent did not see a live frame' }
+        $window.Close()
+        Write-Output 'shown'
+        return
+    }
     [Console]::WriteLine('Showing window')
     $window.Show()
     $window.UpdateLayout()
+    Update-WrappedWindow $true $false
+    if ($window.IsVisible) { throw 'Background panel visible' }
+    Update-WrappedWindow $true $true
+    $window.UpdateLayout()
+    if (!$window.IsVisible) { throw 'Panel did not return to owner' }
     [Console]::WriteLine('Testing controls')
+    if ($FocusRecap) {
+        if ($ui.Thread.IsVisible -or $ui.Recap.Content -ne 'Reveal my 2026') { throw 'Incorrect primary action' }
+        $focusEvent = [Windows.Input.KeyboardFocusChangedEventArgs]::new([Windows.Input.Keyboard]::PrimaryDevice, 0, $null, $ui.Keys)
+        $focusEvent.RoutedEvent = [Windows.Input.Keyboard]::GotKeyboardFocusEvent
+        $ui.Keys.RaiseEvent($focusEvent)
+        $window.UpdateLayout()
+    }
     foreach ($control in $ui.Thread, $ui.Recap, $ui.Dismiss, $ui.Keys) {
         if (!$control.IsVisible -or $control.ActualWidth -le 0 -or $control.ActualHeight -le 0) {
             throw "Missing visible control $($control.Name) in $Layout"

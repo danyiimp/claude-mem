@@ -3,9 +3,28 @@ param(
     [ValidateSet('Claude','Codex','WindowsTerminal','wezterm-gui')][string]$Client,
     [string]$Headline, [string]$Summary,
     [ValidateSet('startup','compact')][string]$Layout,
+    [int]$ParentId,
+    [switch]$FocusRecap,
+    [switch]$ConfirmStart,
     [switch]$CheckLayout
 )
 $ErrorActionPreference = 'Stop'
+# The detached helper can distinguish a failed start from a lost result.
+# Direct invocations and older launchers do not use a control pipe.
+if ($ConfirmStart) {
+    [Console]::Out.WriteLine('ready')
+    [Console]::Out.Flush()
+    if ([Console]::In.ReadLine() -cne 'proceed') { exit 1 }
+}
+# Only report failures known to precede Show(). Never copy exception details,
+# policy text or paths into the helper protocol. CheckLayout keeps test errors.
+$startupPhase = 'load'
+trap {
+    if ($CheckLayout -or !$startupPhase) { break }
+    [Console]::WriteLine("failed $startupPhase")
+    [Console]::Out.Flush()
+    exit 1
+}
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
@@ -13,15 +32,49 @@ using System.Runtime.InteropServices;
 public static class WrappedWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint owner);
+    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackageFamilyName(IntPtr process, ref uint size, System.Text.StringBuilder name);
+
+    public static string PackageFamily(uint id) {
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id);
+        if (process == IntPtr.Zero) return null;
+        try {
+            // PACKAGE_FAMILY_NAME_MAX_LENGTH plus the terminator.
+            uint size = 65;
+            var name = new System.Text.StringBuilder((int)size);
+            return GetPackageFamilyName(process, ref size, name) == 0 ? name.ToString() : null;
+        } finally {
+            CloseHandle(process);
+        }
+    }
 }
 '@
+function Get-WrappedOwnerFamily([uint32]$Id) {
+    [WrappedWindow]::PackageFamily($Id)
+}
+function Test-WrappedOwner([string]$Expected, [string]$Actual, [uint32]$Id) {
+    if (!$Id -or !$Expected -or !$Actual) { return $false }
+    if ($Actual -eq $Expected) { return $true }
+    # The Windows Store Codex update renamed its desktop executable. Only
+    # accept this alias for the Codex package that owns the foreground HWND.
+    if ($Expected -ne 'Codex' -or $Actual -ne 'ChatGPT') { return $false }
+    try { return (Get-WrappedOwnerFamily $Id) -ceq 'OpenAI.Codex_2p2nqsd0c76g0' }
+    catch { return $false }
+}
 $ownerWindow = [WrappedWindow]::GetForegroundWindow()
 if (!$CheckLayout) {
     [uint32]$ownerId = 0
     [void][WrappedWindow]::GetWindowThreadProcessId($ownerWindow, [ref]$ownerId)
-    if (!$ownerId -or (Get-Process -Id $ownerId).ProcessName -ne $Client) { return 'skip' }
+    # The owner can exit between the window lookup and Get-Process.
+    if (!$ownerId -or !$Client) { return 'not_foreground' }
+    $ownerName = (Get-Process -Id $ownerId -ErrorAction SilentlyContinue).ProcessName
+    if (!(Test-WrappedOwner $Client $ownerName $ownerId)) { return 'not_foreground' }
 }
 # Only static packaged markup is loaded. User counts are assigned as plain text.
+$startupPhase = 'layout'
 $window = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-panel.xaml')))
 $ui = @{}
 foreach ($name in 'Card','Heading','Art','Stats','Count','Keys','Thread','Recap','Dismiss') {
@@ -84,10 +137,16 @@ if ($compact) {
         }
     }
 }
+$recapTitle = if ($FocusRecap) { 'Reveal my 2026' } else { 'View recap' }
+$recapSize = if ($FocusRecap) { 13 } else { 14 }
+$ui.Recap.Content = $recapTitle
+$ui.Recap.FontSize = $recapSize
+if ($FocusRecap) { $ui.Thread.Visibility = 'Collapsed' }
 $ui.Thread.Add_Click({ $window.Tag = 'thread'; $window.Close() })
 $ui.Recap.Add_Click({ $window.Tag = 'open'; $window.Close() })
 $ui.Dismiss.Add_Click({ $window.Tag = 'dismiss'; $window.Close() })
 $ui.Keys.Add_GotKeyboardFocus({
+    $ui.Thread.Visibility = 'Visible'
     $ui.Count.Visibility = 'Hidden'
     $ui.Thread.Content = 'Open X  ' + [char]0x21b5
     $ui.Recap.Content = 'Recap /2026 ' + [char]0x21b5
@@ -96,8 +155,8 @@ $ui.Keys.Add_GotKeyboardFocus({
 })
 $ui.Keys.Add_LostKeyboardFocus({
     $ui.Keys.Clear(); $ui.Count.Visibility = 'Visible'
-    $ui.Thread.Content = 'Support on X  ' + [char]0x2197
-    $ui.Recap.Content = 'View recap'; $ui.Recap.FontSize = 14
+    $ui.Thread.Content = 'Our year on X  ' + [char]0x2197
+    $ui.Recap.Content = $recapTitle; $ui.Recap.FontSize = $recapSize
     $ui.Dismiss.Content = [char]0xd7; $ui.Dismiss.FontSize = 18
 })
 # Handle the preview before the text editor can consume Return. Only the
@@ -115,10 +174,24 @@ $window.Add_PreviewKeyDown({
     }
     if ($window.Tag) { $keyArgs.Handled = $true; $window.Close() }
 })
+function Update-WrappedWindow([bool]$exists, [bool]$foreground) {
+    if (!$exists) { $window.Close(); return }
+    if (!$foreground -and $window.IsVisible) { $window.Hide() }
+    elseif ($foreground -and !$window.IsVisible) { $window.Show() }
+}
+$display = @{ Shown = $false }
+function Confirm-WrappedRender([bool]$foreground) {
+    if (!$display.Shown -and $window.IsVisible -and $foreground) {
+        $display.Shown = $true
+        [Console]::WriteLine('visible')
+        [Console]::Out.Flush()
+    }
+}
 if ($CheckLayout) {
     $window.Content.Measure([Windows.Size]::new(738,$ui.Card.Height))
     return "ready $($ui.Card.Height)"
 }
+$startupPhase = 'window'
 $bounds = [Windows.Forms.Screen]::FromHandle($ownerWindow).WorkingArea
 $helper = [Windows.Interop.WindowInteropHelper]::new($window)
 $handle = $helper.EnsureHandle()
@@ -127,22 +200,27 @@ $window.Width = [Math]::Min(738.0,$bounds.Width*$scale-40)
 $window.Height = $ui.Card.Height*$window.Width/738
 $window.Left = ($bounds.Left+$bounds.Width/2)*$scale-$window.Width/2
 $window.Top = $bounds.Bottom*$scale-$window.Height-84
-$clock = [Diagnostics.Stopwatch]::StartNew()
+$parentProcess = if ($ParentId) { [Diagnostics.Process]::GetProcessById($ParentId) }
 $timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [TimeSpan]::FromMilliseconds(125)
 $timer.Add_Tick({
+    [uint32]$currentOwner = 0
+    [void][WrappedWindow]::GetWindowThreadProcessId($ownerWindow, [ref]$currentOwner)
     $front = [WrappedWindow]::GetForegroundWindow()
-    $limit = if ($ui.Keys.IsKeyboardFocusWithin) { 30 } elseif ($compact) { 10 } else { 15 }
-    if (($front -ne $ownerWindow -and $front -ne $handle) -or $clock.Elapsed.TotalSeconds -ge $limit) { $window.Close() }
+    $exists = $currentOwner -eq $ownerId -and (!$parentProcess -or !$parentProcess.HasExited)
+    $foreground = $front -eq $ownerWindow -or ($window.IsVisible -and $front -eq $handle)
+    Update-WrappedWindow ($exists -and ($display.Shown -or $foreground)) $foreground
 })
 $loop = [Windows.Threading.DispatcherFrame]::new()
 $window.Add_Closed({ $timer.Stop(); $loop.Continue = $false })
-if ([WrappedWindow]::GetForegroundWindow() -ne $ownerWindow) { return 'skip' }
-$display = @{ Shown = $false }
+[uint32]$verifiedOwner = 0
+[void][WrappedWindow]::GetWindowThreadProcessId($ownerWindow, [ref]$verifiedOwner)
+if ($verifiedOwner -ne $ownerId -or [WrappedWindow]::GetForegroundWindow() -ne $ownerWindow) { return 'not_foreground' }
 $window.Add_ContentRendered({
     $front = [WrappedWindow]::GetForegroundWindow()
-    if ($window.IsVisible -and ($front -eq $ownerWindow -or $front -eq $handle)) { $display.Shown = $true }
+    Confirm-WrappedRender ($front -eq $ownerWindow -or $front -eq $handle)
 })
+$startupPhase = $null
 $window.Show()
 $timer.Start()
 [Windows.Threading.Dispatcher]::PushFrame($loop)

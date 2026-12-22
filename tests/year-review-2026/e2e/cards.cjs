@@ -58,6 +58,17 @@ async function layout(page) {
       const { x, right, width } = el.getBoundingClientRect();
       return width > 0 && (x < -1 || right > innerWidth + 1);
     });
+    // A centered grid can still strand the only action in its first column.
+    if (scope === document.documentElement && matchMedia('(max-width: 760px)').matches) {
+      const buttons = [...document.querySelectorAll('.recap-actions .action')].map(el => el.getBoundingClientRect());
+      if (buttons.length) {
+        const story = document.getElementById('story').getBoundingClientRect();
+        const left = Math.min(...buttons.map(b => b.left));
+        const right = Math.max(...buttons.map(b => b.right));
+        const offset = (left + right - story.left - story.right) / 2;
+        if (Math.abs(offset) > 1) throw Error(`Recap actions are ${offset}px off center at ${innerWidth}px`);
+      }
+    }
     return { overflow: scope.scrollWidth > scope.clientWidth + 1, cut: hidden.map((el) => el.innerText) };
   });
   assert.deepEqual(errors, { overflow: false, cut: [] });
@@ -95,9 +106,15 @@ async function exportsFor(page, dest, save = false) {
     assert.match(caption, /\?\nhttps:\/\/cmem\.ai\/2026$/);
     assert.doesNotMatch(caption, forbidden);
     assert.doesNotMatch(caption, /Cloud Sync|trial|Codex|Grok Build|file:\/\/|\?r=/i);
-    if (card === 'identity') assert.match(caption, /^I’m The .+\. What are you\?/);
+    if (card === 'identity') assert.match(caption, /^I’m The .+\. 240 memories in 2026\. What did you build\?/);
     if (card === 'run') assert.match(caption, /streak was 60 days/);
     if (card === 'year') assert.match(caption, /240 memories/);
+    await page.evaluate(() => { window.open = (...args) => { window.draft = args; }; });
+    await page.getByRole('button', { name: 'Draft on X ↗' }).click();
+    const [url, target, features] = await page.evaluate(() => window.draft);
+    assert.equal(url, 'https://x.com/intent/tweet?text=' + encodeURIComponent(caption));
+    assert.equal(target, '_blank');
+    assert.equal(features, 'noopener,noreferrer');
     captions.add(caption);
     await page.click('#suggested-caption button');
     assert.equal(await page.evaluate(() => window.copies.at(-1)), caption);
@@ -280,6 +297,116 @@ async function filmLabels(context, dir) {
   }
 }
 
+// Use the actual offline script with a recording fetch stub. No page may
+// contact checkout, an analytics service or even an actual local listener.
+async function visibility(context, popup, empty) {
+  async function preview({ html = popup, reduced = true, expired = false, dnt = false, noObserver = false } = {}) {
+    const page = await context.newPage();
+    if (!reduced) await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.evaluate(({ dnt, noObserver }) => {
+      window.actions = [];
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      if (dnt) Object.defineProperty(navigator, 'doNotTrack', { value: '1' });
+      if (noObserver) window.IntersectionObserver = undefined;
+      window.fetch = async url => { window.actions.push(url.split('/').pop()); };
+    }, { dnt, noObserver });
+    const until = Date.now() + (expired ? -1 : 60000);
+    await page.setContent(html.replace('</head>',
+      '<meta name="local-actions" content="http://127.0.0.1:1/local" data-until="' + until + '"></head>'));
+    await page.evaluate(() => {
+      document.addEventListener('click', event => { if (event.target.closest('a')) event.preventDefault(); }, true);
+    });
+    await page.waitForSelector(reduced ? '#stage h1' : '#player');
+    return page;
+  }
+  const visible = (page, show) => page.evaluate(show => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: !show });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, show);
+  const waitFor = (page, name) => page.waitForFunction(name => window.actions.includes(name), name);
+  const check = async (page, expected) => {
+    await page.evaluate(() => new Promise(done =>
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)))));
+    assert.deepEqual(await page.evaluate(() => window.actions.slice().sort()), expected.slice().sort());
+  };
+  const seen = ['recap_opened', 'cards_seen', 'cloud_cta_seen', 'trial_offer_seen'];
+  const page = await preview();
+  await check(page, []);
+  await page.evaluate(() => {
+    delete document.hidden;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await check(page, []);
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.querySelector('#deck canvas').style.transform = 'translateX(-200vw)';
+    // Leave just 35% of the button inside the viewport.
+    Object.assign(document.querySelector('[data-cloud=handoff]').style,
+      { position: 'fixed', left: '100px', top: '100vh', transform: 'translateY(-35%)' });
+  });
+  await visible(page, true);
+  await waitFor(page, 'recap_opened');
+  await check(page, ['recap_opened']);
+  await page.locator('#deck canvas').first().evaluate(el => el.style.removeProperty('transform'));
+  await waitFor(page, 'cards_seen');
+  await page.click('[data-action=export]');
+  await page.locator('[data-cloud=handoff]').evaluate(el => el.removeAttribute('style'));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await check(page, ['recap_opened', 'cards_seen', 'picker_opened']);
+  await page.keyboard.press('Escape');
+  await waitFor(page, 'trial_offer_seen');
+  await visible(page, false);
+  await visible(page, true);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.locator('[data-cloud=handoff]').click();
+  await page.locator('[data-cloud=handoff]').click();
+  await check(page, [...seen, 'picker_opened', 'cloud_clicked', 'trial_offer_clicked']);
+  await page.close();
+
+  const cancelled = await preview();
+  await cancelled.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    document.querySelector('[data-cloud=decline]').click();
+  });
+  await waitFor(cancelled, 'cards_seen');
+  await check(cancelled, ['cards_seen', 'recap_opened']);
+  await cancelled.close();
+
+  const sample = popup.replace(/(<script id="data" type="application\/octet-stream">)([^<]+)/, (_, tag, encoded) => {
+    const model = JSON.parse(Buffer.from(encoded, 'base64').toString());
+    return tag + Buffer.from(JSON.stringify({ ...model, sample: true })).toString('base64');
+  });
+  for (const settings of [{ html: empty }, { html: sample }, { expired: true }, { dnt: true }, { noObserver: true }]) {
+    const silent = await preview(settings);
+    await visible(silent, true);
+    await check(silent, []);
+    await silent.close();
+  }
+  for (const mode of ['skip', 'reduced-motion', 'finish']) {
+    const film = await preview({ reduced: false });
+    await check(film, []);
+    await visible(film, true);
+    await waitFor(film, 'recap_opened');
+    await check(film, ['recap_opened']);
+    if (mode === 'skip') await film.click('#skip');
+    if (mode === 'reduced-motion') {
+      await visible(film, false);
+      await film.emulateMedia({ reducedMotion: 'reduce' });
+      await film.waitForSelector('#stage h1');
+      await check(film, ['recap_opened']);
+      await visible(film, true);
+    }
+    if (mode === 'finish') await film.waitForSelector('#stage h1', { timeout: 26000 });
+    await waitFor(film, 'cards_seen');
+    await waitFor(film, 'trial_offer_seen');
+    await check(film, mode === 'finish' ? [...seen, 'film_finished'] : seen);
+    await film.close();
+  }
+  console.log('PASS hidden, offscreen, reflow, modal, decline, empty, expiry, DNT, skips and complete playback');
+}
+
 async function run(dir) {
   const { chromium } = require(process.env.PW || 'playwright');
   const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking'] });
@@ -304,19 +431,33 @@ async function run(dir) {
     page.on('pageerror', (err) => issues.push(err.message));
     // Use the packaged free report with the same flag the panel renderer
     // writes. Exercise the shipped JS and the actual link without opening it.
+    const post = 'https://x.com/Claude_Memory/status/123456789';
     const popup = readFileSync(join(dir, 'free.html'), 'utf8').replace(
       /(<script id="data" type="application\/octet-stream">)([^<]+)/,
       (_, tag, encoded) => {
         const model = JSON.parse(Buffer.from(encoded, 'base64').toString());
         assert.equal(model.fromPanel, undefined);
-        return tag + Buffer.from(JSON.stringify({ ...model, fromPanel: true })).toString('base64');
+        return tag + Buffer.from(JSON.stringify({ ...model, fromPanel: true, post, postExpiry: Date.now() + 60000 })).toString('base64');
       },
     );
     await page.setContent(popup);
     assert.equal(
       await page.locator('[data-action=cloud][data-cloud=handoff]').getAttribute('href'),
-      'https://cmem.ai/cloud-sync/start?offer=cloud_sync_monthly&trial_entry=wrapped_popup&utm_source=claude_mem_skill&utm_campaign=year_in_review_2026&trial_card=0',
+      'https://cmem.ai/2026/sync/popup',
     );
+    const thread = page.locator('.support-post');
+    assert.equal(await thread.innerText(), 'Repost on X ↗');
+    assert.equal(await thread.getAttribute('href'), post);
+    assert.equal(await thread.getAttribute('rel'), 'noopener noreferrer');
+    assert.match(await page.locator('.repost-note').innerText(), /open source/);
+    assert.equal(await page.locator('.recap-actions .secondary').count(), 2);
+    await layout(page);
+    await page.screenshot({ path: join(screens, 'popup-offer.png'), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await layout(page);
+    assert.equal(await thread.isVisible(), true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await visibility(context, popup, readFileSync(join(dir, 'replica.html'), 'utf8'));
     console.log('PASS popup recap links to the attributed no-card trial');
     let reference;
     for (const name of ['free', 'titles', 'trial', 'waiting', 'connected', 'replica']) {
@@ -334,7 +475,7 @@ async function run(dir) {
       }
       if (name === 'titles' || name === 'free') {
         assert.equal(await page.locator('#offer-title').textContent(), 'Bring your memory everywhere.');
-        assert.match(text, /Pick up where you left off,\s+whichever AI agent you open next\./);
+        assert.match(text, /Make a decision in Codex\. Pick up in Grok Build/);
         assert.match(await page.locator('.score').innerText(), /240 memories/);
         assert.doesNotMatch(text, /across computers/i);
         assert.match(text, /Start my free 30-day trial/);
@@ -355,17 +496,17 @@ async function run(dir) {
       else assert.equal(await page.locator('.sync-context').count(), 0);
       assert.equal(await page.locator('.carry a').count(), 1);
       if (name === 'connected') assert.match(text, /This computer has synced a memory/);
-      if (name === 'trial') assert.match(text, /Connect this computer/);
+      if (name === 'trial') assert.match(text, /Connect another agent/);
+      if (name === 'waiting') assert.match(text, /Sign in to check your plan and device sync status/);
       if (name === 'trial' || name === 'connected' || name === 'waiting') {
         assert.doesNotMatch(text, /Start my free 30-day trial|No automatic charges|Bring your memory everywhere/);
         assert.equal(await page.locator('[data-action=export].primary').count(), 1);
       }
       const link = page.locator('[data-action=cloud][data-cloud=handoff]');
-      assert.equal(
-        await link.getAttribute('href'),
-        'https://cmem.ai/cloud-sync/start?offer=cloud_sync_monthly&trial_entry=skills&utm_source=claude_mem_skill&utm_campaign=year_in_review_2026' +
-          (name === 'free' || name === 'titles' ? '&trial_card=0' : ''),
-      );
+      const destination = name === 'trial' ? 'https://cmem.ai/connect'
+        : name === 'connected' || name === 'waiting' ? 'https://cmem.ai/account'
+        : 'https://cmem.ai/2026/sync';
+      assert.equal(await link.getAttribute('href'), destination);
       assert.equal(await link.getAttribute('referrerpolicy'), 'no-referrer');
       assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
       const files = await exportsFor(page, screens, !reference);

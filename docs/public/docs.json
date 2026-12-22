@@ -158,6 +158,7 @@
           "autogen-integration",
           "bedrock-agentcore",
           "claude-agent-sdk",
+          "composio-integration",
           "crewai-integration",
           "dify-integration",
           "elizaos",
@@ -170,13 +171,16 @@
           "omnigent-integration",
           "openai-agents-integration",
           "paperclip",
+          "perplexity-integration",
           "pipecat",
           "pydantic-ai-integration",
           "smolagents-integration",
           "strands-agents-integration",
           "tealtiger-integration",
+          "vapi-integration",
           "vercel-ai-sdk",
-          "vercel-chat"
+          "vercel-chat",
+          "zapier-integration"
         ]
       },
       {

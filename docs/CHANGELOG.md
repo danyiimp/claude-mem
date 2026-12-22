@@ -4,6 +4,55 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [17.18.1] - 2026-12-21
+
+### Memory capture reliability
+
+- `npx claude-mem doctor` now distinguishes intentionally disabled capture from a refused observer login, even when the worker answers health checks. It gives targeted repair advice without printing the provider response. (#7640)
+- Session startup skips a redundant probe when the worker version already matches and readiness is confirmed. This leaves more time for the first prompt to reach the worker. (#7641)
+- Claude stream authentication refusals now use the existing access-failure handling and cooldown. This keeps the session available for fresh work after access is restored. (#7642)
+- Observer setup failures now point to the correct dependency, including an unavailable working directory. Existing opt-in aggregate error reports distinguish failed starts from inference attempts. (#7643)
+
+If sessions appear without observations, run `npx claude-mem doctor`, resolve any reported setup or access issue, then try a new session. This patch does not re-enable disabled capture or replay missed activity.
+
+## [17.18.0] - 2026-12-21
+
+### Follow a question back to the evidence
+
+- **MemSearch can reuse what it learns from a follow-up.** Start with search, timeline and selected observations as usual. If a deployment note says a rollout succeeded but leaves out which service timed out, ask for a local re-observation. The focused TITANS observer checks existing notes and can revisit the relevant archived text, including turns that never produced a note. It searches the combined findings again and reports which saved notes it considered, which events it revisited and which findings it added. (#7625)
+- **Keep the new evidence when you choose.** Preview `reobserve_transcript` to see the scope and maximum model calls. Applying the request uses an installed local Ollama model. Save supported findings explicitly with `save_meta_observation` or the CLI’s `observer dream --dynamic --apply --save`. The local index keeps earlier notes alongside the additions. A later question can combine saved actions and quantities from the same source without sending the original event text to the model again.
+- **Check the citations before relying on a total.** The worker checks new quotes against archived text and computes sums from cited quantities. Partial or resumed pages yield no whole-series answer. Coverage is limited to the permitted archive, and deciding whether two accounts describe the same event still takes judgment. [How local re-observation works](https://github.com/thedotmack/claude-mem/blob/v17.18.0/docs/architecture/layer-3-replay.md#reusing-evidence-after-a-clarification)
+
+### More reliable history and knowledge exports
+
+- Session batches and memory exports now put the newest sessions first even when older records use seconds and newer records use milliseconds. (#7604 by @dark13b)
+- Request progress orders older prompts correctly, displays their actual dates and can find those prompts when checking the evidence for a request. (#7617 by @LuckVd)
+- Knowledge corpora retain files read or changed when an observation stored a single path as plain text or a JSON string. (#7618 by @HEOJUNFO)
+
+## [17.17.0] - 2026-12-20
+
+### Your year in review, at your pace
+
+- **Come back to Wrapped when you are ready.** The native invitation in supported Claude and Codex windows stays open without a countdown. Switch windows to hide it and return to the same window to bring it back. Press Esc or click × to dismiss reminders for this profile. The recap command remains available. If startup could not show a panel, a later startup or compaction can try again. Text-only hosts keep the scheduled message. (#7559, #7561, #7592)
+- **Open your private recap** with `/2026` in Claude Code, `$2026` in Codex with the shortcut installed, or `npx claude-mem@latest 2026` in a terminal. The finale illustrates how your tools could share context. Watching it transfers no memories. Eligible visitors can explore a card-free Cloud Sync trial. **Draft on X** opens a composer with the caption and public link. You choose whether to attach your card and post. (#7591)
+- Fixed repeat invitations after a restart, reduced window polling on macOS and kept open panels from holding the Windows plugin directory during updates. (#7598)
+- **Privacy and measurement.** A local profile gets one of two invitation layouts, with or without a second button for the community post. Anonymous telemetry can report layout, delivery, visibility and outcomes. With telemetry explicitly enabled, the automatically opened local preview can report actions such as seeing an offer or opening a draft for up to three minutes. This excludes memory contents and paths. Saved reports reopen offline. Set `DO_NOT_TRACK=1` to opt out. [How measurement works](https://github.com/thedotmack/claude-mem/blob/v17.17.0/docs/year-in-review.md#measuring-the-2026-invitation) (#7560, #7592)
+
+### Setup, recall and everyday fixes
+
+- The viewer now shows, copies and filters text saved in older observations. (#7602)
+- Closing the installer terminal during checkout no longer leaves setup waiting indefinitely. Reopen setup and choose **Retry setup** to request a fresh checkout. A paid checkout is preserved. (#7365, #7600)
+- With `CLAUDE_MEM_SEMANTIC_INJECT=auto`, follow-up prompts can recall earlier decisions. Search gives less weight to broad single-word matches, respects branch scope when loading ranked sessions and highlights copied record IDs more reliably. (#7551, #7571, #7580, #7593, #7595)
+- Sessions now sort consistently across timestamps recorded in seconds or milliseconds. My Work handles completed and dropped tasks and localized date ranges more consistently. Folder context better matches Windows paths and attributes activity to the correct folder. (#7583, #7599, #7575, #7576, #7573)
+- Improved transcript parsing, relative CLI paths, configuration handling and timeline ordering. Added examples for Zapier, Vapi and Perplexity Search. (#7565, #7567, #7568, #7569, #7570, #7574, #7556, #7557, #7558)
+
+## [17.16.1] - 2026-12-20
+
+## Starting a Cloud Sync trial connects this computer in the same step
+
+- **Choosing the free Cloud Sync trial on the setup page now brings this computer along** (#7548 by @thedotmack). Since 17.3.1 the trial opened in a separate tab, and you had to come back to setup and press Connect your device afterwards; most people stopped in between. Now the installer opens the trial with this computer attached: start the trial, type the code the setup page shows when cmem.ai asks, and this computer syncs.
+  - The trial never depends on the connection. If the installer can't attach this computer, or no new tab opens within 15 seconds, the setup page offers the direct trial link as before.
+
 ## [17.16.0] - 2026-12-20
 
 ## A Cloud Sync status line at the top of every session
