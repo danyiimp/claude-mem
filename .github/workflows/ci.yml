@@ -397,6 +397,8 @@ jobs:
 
       # See note in the build job: no committed root lockfile, so npm install.
       - name: Install dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       # Run the frozen-lockfile drift check against the COMMITTED tree BEFORE
