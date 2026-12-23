@@ -3,14 +3,14 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'sync/**']
 
 
 # A newer push to the same branch or PR cancels the older run: its result is
 # already out of date. 174 of 224 CI push runs on main (Nov 1-7) were superseded
 # yet ran to the end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/') && format('refs/heads/{0}', github.head_ref) || github.ref }}
   cancel-in-progress: true
 
 # Least privilege like the publish workflows: this job only reads the repo.
