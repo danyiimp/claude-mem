@@ -46,6 +46,8 @@ jobs:
       # be used here — matches windows.yml / npm-publish.yml, which install the
       # same way.
       - name: Install dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       - name: Install Fish and ripgrep for regression tests
@@ -156,6 +158,8 @@ jobs:
       # be used here — matches windows.yml / npm-publish.yml, which install the
       # same way.
       - name: Install dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       - name: Install Fish and ripgrep for regression tests
@@ -282,6 +286,8 @@ jobs:
           bun-version: 1.4.4
 
       - name: Install repository dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       - name: Install sync-api dependencies
@@ -362,6 +368,8 @@ jobs:
           bun-version: 1.4.4
 
       - name: Install repository dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       - name: bm25 and hybrid search, vector writes and backfill
@@ -488,6 +496,8 @@ jobs:
           node-version: '24'
 
       - name: Install eve for typecheck and tests
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm install --no-audit --no-fund
 
       - name: Typecheck against eve
