@@ -19,6 +19,7 @@ import { spoolWorkStateMcpInstruction, spoolWorkStateMcpResult } from '../cli/wo
 import { MAX_WORK_STATE_FIELDS_JSON_CHARS } from '../shared/work-state-fields.js';
 import { ModeManager } from '../services/domain/ModeManager.js';
 import { SEARCH_FIRST_HINT } from '../shared/search-first.js';
+import { isWorkerAutostartDisabled } from '../shared/worker-autostart.js';
 import { mcpServerInstructions } from '../shared/memory-instructions.js';
 import { claudeCodeAlreadyLoadsInstructions } from '../shared/claude-code-rules-import.js';
 
@@ -843,11 +844,11 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
   },
   {
     name: 'timeline',
-    description: 'Step 2: Get context around results. Params: anchor (observation ID) OR query (finds anchor automatically), depth_before, depth_after, project',
+    description: 'Step 2: Get context around an observation ID or query. Use an S-prefixed summary ID (e.g. S42) as anchor to read its recorded progress and next steps. Params: anchor OR query, depth_before, depth_after, project',
     inputSchema: {
       type: 'object',
       properties: {
-        anchor: { type: ['number', 'string'], description: 'Observation ID to center the timeline around (string ID in server runtime)' },
+        anchor: { type: ['number', 'string'], description: 'Observation ID (string ID in server runtime) or S-prefixed session summary ID (worker only)' },
         query: { type: 'string', description: 'Query to find anchor automatically' },
         depth_before: { type: 'number', description: 'Items before anchor (default 3)' },
         depth_after: { type: 'number', description: 'Items after anchor (default 3)' },
@@ -901,7 +902,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
         return formatMcpPayload('observations', await ctx.client.selectedObservations({ projectId: args.projectId || ctx.projectId, ids: args.ids.map(String) }));
       }
       return workerProjectIdRefusal('get_observations', args)
-        ?? await callWorker('/api/observations/batch', { body: withCheckoutProjects(args ?? {}, currentCheckout()) });
+        ?? await callWorker('/api/observations/batch', { body: { ...withCheckoutProjects(args ?? {}, currentCheckout()), includeToolUseRefs: true } });
     }
   },
   {
@@ -914,7 +915,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
           type: 'array',
           maxItems: 100,
           items: { type: ['number', 'string'] },
-          description: 'Tool-use ids to fetch (required, at most 100; split larger selections). Numeric tool_uses.id or opaque tool_use_id strings.'
+          description: 'Tool-use ids to fetch (required, at most 100; split larger selections). For #T42 in get_observations or deep search, pass the number 42. Never reuse observation IDs. Also accepts opaque tool_use_id strings.'
         },
         limit: { type: 'number', description: 'Max rows to return (default 100, max 200)' },
         project: { type: 'string', description: 'Filter by project name' },
@@ -1583,13 +1584,15 @@ function createMcpServer(getCwd?: CwdResolver): Server {
     isWorkStateBatchEnabled(loadFromFileOnce().CLAUDE_MEM_WORK_STATE_BATCH_ENABLED) ? 'true' : 'false'
   ];
   const runtime = selectRuntime();
-  const memoryInstructionsEnabled = loadFromFileOnce().CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED !== 'false';
+  const settings = loadFromFileOnce();
+  const memoryInstructionsEnabled = settings.CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED !== 'false';
   const toolInstructions = mcpServerInstructions({
-    language: ModeManager.getInstance().languageForMode(loadFromFileOnce().CLAUDE_MEM_MODE),
+    language: ModeManager.getInstance().languageForMode(settings.CLAUDE_MEM_MODE),
     runtime,
     workStateEnabled: workStateRuleIncluded,
     memoryInstructionsEnabled,
     repoIndexEnabled: runtime === 'worker' && repoIndexTraceEnabled(),
+    workerManagedExternally: isWorkerAutostartDisabled(settings),
   });
   const instructions = claudeCodeAlreadyLoadsInstructions(toolInstructions) ? '' : toolInstructions;
   const server = new Server(
