@@ -27,6 +27,8 @@ const READ_TIMEOUT_MS = 5000;
 /** Starts every reason that means `security` failed to reach the login, not that there is none (#5250). */
 export const MACOS_KEYCHAIN_LOOKUP_FAILED_PREFIX = 'macOS keychain lookup failed';
 
+export const MACOS_CONNECTION_LOST_REASON = 'the worker lost its connection to macOS';
+
 /**
  * #4037 — Claude Code (measured in 2.1.268 `pk()`) only accepts keychain
  * account names matching `/^[a-zA-Z0-9._-]+$/`. A Unix username that fails
@@ -304,7 +306,27 @@ export async function readMacOsKeychain(
       result = alternateResult;
     }
   }
+  if (result.kind === 'absent' && await hasLostMacOsConnection(execImpl) === true) {
+    logger.warn('OAUTH', 'The worker lost its connection to macOS, so it cannot reach any keychain', { service: serviceName });
+    return {
+      kind: 'absent',
+      reason: `${MACOS_KEYCHAIN_LOOKUP_FAILED_PREFIX} for service "${serviceName}": ${MACOS_CONNECTION_LOST_REASON}`,
+    };
+  }
   return result;
+}
+
+export async function hasLostMacOsConnection(
+  execImpl: typeof execFileAsync = execFileAsync,
+  timeoutMs: number = READ_TIMEOUT_MS,
+): Promise<boolean | null> {
+  try {
+    await execImpl('/bin/launchctl', ['managername'], { timeout: timeoutMs, windowsHide: true });
+    return false;
+  } catch (error) {
+    const { exitCode, stderr } = getSecurityCommandDiagnostic(error);
+    return exitCode === 153 || /could not get manager name/i.test(stderr ?? '') ? true : null;
+  }
 }
 
 // The keychain items (service + account) this worker process has read (#5250).
@@ -865,9 +887,8 @@ export async function readClaudeOAuthToken(
   // platform; only the macOS keychain also derives a service name from it.
   // A per-session observer account supplies its own profile, so one worker can
   // bill each session to the login its host actually exported.
-  const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
   const credentialProfile = profileOverride
-    ?? resolveClaudeCredentialProfile(settings.CLAUDE_MEM_CLAUDE_CONFIG_DIR);
+    ?? resolveClaudeCredentialProfile(SettingsDefaultsManager.loadFromFile(paths.settings()).CLAUDE_MEM_CLAUDE_CONFIG_DIR);
 
   const storedResult = await readStoredClaudeCredential(credentialProfile, execImpl);
   if (storedResult.kind === 'present') return storedResult;

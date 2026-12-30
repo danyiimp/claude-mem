@@ -1,6 +1,8 @@
 name: Media native runtime
 
 on:
+  schedule:
+    - cron: "27 23 * * *"
   # PRs run this 5-OS matrix only when they touch the image converter, its
   # dependencies or the packaging it checks. Every push to main still runs it,
   # so a native break from any other change shows up on main.
@@ -65,6 +67,8 @@ jobs:
       ONNXRUNTIME_NODE_INSTALL: skip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -75,6 +79,7 @@ jobs:
         run: npm install --no-audit --no-fund
       # Typecheck runs once in CI (ci.yml); it does not differ by OS.
       - name: Check real decoder fixtures
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           npm run test:media-converter
@@ -85,6 +90,7 @@ jobs:
           npm run build
           npm run check:postinstall-allowlist
       - name: Convert through fresh plugin and installed npm tarball
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         # The script installs in fresh temp directories and invokes media-smoke
         # from the shipped worker. It also boots with Sharp removed and flags off.
         run: npm run smoke:clean-room

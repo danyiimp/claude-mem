@@ -278,6 +278,18 @@ describe('checkout and file selection', () => {
     expect(selectMatchingRules([ui], 'edit ui/a.tsx', { ...options, cwd: '/repo/src' })).toHaveLength(1);
   });
 
+  it('matches one Unicode character per ? in prompt and tool paths', () => {
+    const glyph = makeRule({ ...ui, ruleId: 'glyph', when: 'files: glyphs/?.svg', then: 'Check glyph widths.' });
+    const pair = makeRule({ ...ui, ruleId: 'pair', when: 'files: glyphs/??.svg', then: 'Check pair kerning.' });
+    const rules = [glyph, pair];
+    expect(selectMatchingRules(rules, 'edit glyphs/𠮷.svg', options)).toEqual([glyph]);
+    expect(selectMatchingRules(rules, '', { ...options, files: ['/repo/glyphs/𠮷田.svg'] })).toEqual([pair]);
+
+    const suffix = { ...pair, when: 'files: icons/*??.svg' };
+    expect(selectMatchingRules([suffix], 'edit icons/🚀.svg', options)).toEqual([]);
+    expect(selectMatchingRules([suffix], 'edit icons/set-🚀🌎.svg', options)).toEqual([suffix]);
+  });
+
   it('keeps route groups and dynamic segments in bare prompt paths', () => {
     expect(ids('edit src/ui/(chat)/layout.tsx')).toEqual(['ui']);
     expect(ids('edit src/ui/chat/[id]/page.tsx')).toEqual(['ui']);
@@ -287,6 +299,19 @@ describe('checkout and file selection', () => {
     expect(ids('see [the page](src/ui/(chat)/chat/[id]/page.tsx)')).toEqual(['ui']);
     expect(ids('see [src/ui/card.tsx] and (docs/guide.md)').sort()).toEqual(['docs', 'ui']);
     expect(ids('edit ../src/ui/[id]/page.tsx')).toEqual([]);
+  });
+
+  it('keeps Next.js interception markers attached to the route in bare paths', () => {
+    const suffix = makeRule({ ...ui, ruleId: 'suffix', when: 'files: photo/*/page.tsx' });
+    for (const marker of ['(.)', '(..)', '(..)(..)', '(...)']) {
+      const file = `src/ui/@modal/${marker}photo/[id]/page.tsx`;
+      const prompt = `edit ${file}:12:8`;
+      expect(ruleFiles(prompt, options)).toEqual([file]);
+      expect(selectMatchingRules([ui, suffix], prompt, options)).toEqual([ui]);
+    }
+    expect(ids('edit src/ui/@modal/(.)[id]/page.tsx')).toEqual(['ui']);
+    expect(ruleFiles('edit (..)photo\\[id]\\page.tsx', options)).toEqual(['(..)photo/[id]/page.tsx']);
+    expect(ids('see(...)src/ui/card.tsx')).toEqual(['ui']);
   });
 
   it('treats a period after a bracketed filename as punctuation', () => {

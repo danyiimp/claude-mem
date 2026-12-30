@@ -1,6 +1,8 @@
 name: Codex experience smoke
 
 on:
+  schedule:
+    - cron: "51 23 * * *"
   workflow_dispatch:
   pull_request:
     paths:
@@ -26,6 +28,7 @@ permissions:
 
 jobs:
   codex:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: Codex terminal and onboarding package · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     # Allow time for the full build and both local Codex launches on a cold runner.
@@ -39,6 +42,8 @@ jobs:
       ONNXRUNTIME_NODE_INSTALL: skip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'

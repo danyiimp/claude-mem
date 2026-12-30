@@ -641,6 +641,7 @@ run_openclaw() {
 CLAUDE_MEM_REPO="https://github.com/thedotmack/claude-mem.git"
 CLAUDE_MEM_BRANCH="${CLI_BRANCH:-main}"
 PLUGIN_FRESHLY_INSTALLED=""
+MEMORY_SLOT_BEFORE_INSTALL=""
 
 resolve_extension_dir() {
   local oc_config="${HOME}/.openclaw/openclaw.json"
@@ -834,7 +835,13 @@ NODE
 
   local oc_config="${HOME}/.openclaw/openclaw.json"
   local saved_plugin_config=""
+  local keep_allowlist="false"
   if [[ -f "$oc_config" ]]; then
+    # Read before the cleanup below, which can empty a list that names only claude-mem.
+    keep_allowlist=$(INSTALLER_CONFIG_FILE="$oc_config" node -e "
+      const allow = JSON.parse(require('fs').readFileSync(process.env.INSTALLER_CONFIG_FILE, 'utf8'))?.plugins?.allow;
+      process.stdout.write(String(Array.isArray(allow) && allow.length > 0));
+    " 2>/dev/null) || true
     saved_plugin_config=$(INSTALLER_CONFIG_FILE="$oc_config" node -e "
       const fs = require('fs');
       const configPath = process.env.INSTALLER_CONFIG_FILE;
@@ -860,6 +867,10 @@ NODE
     " 2>/dev/null) || true
   fi
 
+  # `plugins install` and `enable` hand the memory slot to claude-mem, so
+  # configure_memory_slot cannot read it. A slot nobody set exits non-zero.
+  MEMORY_SLOT_BEFORE_INSTALL="$(run_openclaw config get plugins.slots.memory 2>/dev/null)" || true
+
   local -a install_flags=()
   local flag
   while IFS= read -r flag; do
@@ -884,33 +895,35 @@ NODE
   fi
 
   if [[ -f "$oc_config" ]]; then
-    if ! INSTALLER_CONFIG_FILE="$oc_config" node -e "
+    if ! INSTALLER_CONFIG_FILE="$oc_config" INSTALLER_KEEP_ALLOWLIST="$keep_allowlist" node -e "
       const fs = require('fs');
       const configPath = process.env.INSTALLER_CONFIG_FILE;
       const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (!config.plugins) config.plugins = {};
-      if (!Array.isArray(config.plugins.allow)) config.plugins.allow = [];
-      if (!config.plugins.allow.includes('claude-mem')) {
-        config.plugins.allow.push('claude-mem');
-        fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-        console.log('Added claude-mem to plugins.allow');
-      } else {
-        console.log('claude-mem already in plugins.allow');
+      // A non-empty plugins.allow is exclusive, so join a list the user keeps and never start one.
+      const allow = Array.isArray(config.plugins?.allow) ? config.plugins.allow : [];
+      if (allow.length > 0 || process.env.INSTALLER_KEEP_ALLOWLIST === 'true') {
+        if (!allow.includes('claude-mem')) {
+          config.plugins = { ...config.plugins, allow: [...allow, 'claude-mem'] };
+          fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+          console.log('Added claude-mem to plugins.allow');
+        } else {
+          console.log('claude-mem already in plugins.allow');
+        }
       }
     " 2>&1; then
       warn "Failed to write plugins.allow — claude-mem may need manual allowlisting"
     fi
   else
-    info "OpenClaw config not yet materialized; will ensure allowlist in post-install"
+    info "OpenClaw config not yet materialized; will check the allowlist in post-install"
     if run_openclaw status --json >/dev/null 2>&1 && [[ -f "$oc_config" ]]; then
       if ! INSTALLER_CONFIG_FILE="$oc_config" node -e "
         const fs = require('fs');
         const configPath = process.env.INSTALLER_CONFIG_FILE;
         const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        if (!config.plugins) config.plugins = {};
-        if (!Array.isArray(config.plugins.allow)) config.plugins.allow = [];
-        if (!config.plugins.allow.includes('claude-mem')) {
-          config.plugins.allow.push('claude-mem');
+        // As above: only join a list that already restricts plugins.
+        const allow = config.plugins?.allow;
+        if (Array.isArray(allow) && allow.length > 0 && !allow.includes('claude-mem')) {
+          allow.push('claude-mem');
           fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
           console.log('Added claude-mem to plugins.allow (post-materialization)');
         }
@@ -1001,7 +1014,8 @@ configure_memory_slot() {
 
   info "Updating OpenClaw configuration to use claude-mem memory slot..."
 
-  INSTALLER_CONFIG_FILE="$config_file" INSTALLER_WORKER_PORT="${WORKER_PORT:-}" node -e "
+  INSTALLER_CONFIG_FILE="$config_file" INSTALLER_WORKER_PORT="${WORKER_PORT:-}" \
+    INSTALLER_SLOT_BEFORE_INSTALL="${MEMORY_SLOT_BEFORE_INSTALL:-}" node -e "
     const fs = require('fs');
     const configPath = process.env.INSTALLER_CONFIG_FILE;
     // The resolved worker port (resolve_worker_port). Without one, the plugin
@@ -1020,8 +1034,9 @@ configure_memory_slot() {
     if (!config.plugins.entries) config.plugins.entries = {};
 
     // Remember who owned the memory slot before install takes it; uninstall
-    // restores it instead of leaving the slot permanently reassigned.
-    const previousMemorySlot = config.plugins.slots.memory;
+    // restores it instead of leaving the slot permanently reassigned. When the
+    // install step was skipped, the file still names the owner.
+    const previousMemorySlot = process.env.INSTALLER_SLOT_BEFORE_INSTALL || config.plugins.slots.memory;
 
     // Ensure claude-mem entry exists and is enabled
     if (!config.plugins.entries['claude-mem']) {

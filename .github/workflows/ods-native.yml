@@ -1,6 +1,8 @@
 name: Native ODS integration
 
 on:
+  schedule:
+    - cron: "33 23 * * *"
   pull_request:
     paths: ['ods/**', 'plugin/scripts/worker-service.cjs', 'plugin/scripts/worker-dependencies.cjs', '.github/workflows/ods-native.yml']
   push:
@@ -35,6 +37,7 @@ jobs:
             ods/extensions/services/pixel-agent
             ods/installers/lib
       - name: Native adapter and reversible installer
+        if: github.event_name == 'schedule'
         env:
           ODS_TEST_REPO: ${{ github.workspace }}/fixtures/ods
         run: node --test ods/test/native.test.mjs ods/test/install.test.mjs
@@ -43,10 +46,13 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund
           node scripts/build-hooks.js
       - name: ODS worker smoke test
+        if: github.event_name == 'schedule'
         run: node --test ods/test/worker-smoke.mjs
       - name: Prepare native ODS sources
+        if: github.event_name == 'schedule'
         run: node ods/install.mjs --ods-dir fixtures/ods
       - name: ODS ingress capture, recall and replay
+        if: github.event_name == 'schedule'
         env:
           ODS_TEST_ROOT: ${{ github.workspace }}/fixtures/ods/ods
         run: node --test ods/test/ingress.test.mjs

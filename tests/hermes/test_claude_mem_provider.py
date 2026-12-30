@@ -6,6 +6,7 @@ same abstract base as Hermes, and a local HTTP server stands in for claude-mem.
 Run: python3 -m unittest discover -s tests/hermes -v
 """
 
+import gc
 import importlib
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import time
 import types
 import unittest
 import urllib.error
+import weakref
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -293,6 +295,16 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(self.fake.requests[1]["body"]["last_assistant_message"], "first answer")
         self.assertEqual(self.fake.requests[2]["body"]["contentSessionId"], "sess-2")
 
+    def test_delayed_sync_after_switch_cannot_replace_the_current_answer(self):
+        self.provider.on_session_switch("sess-2")
+        self.provider.sync_turn("current prompt", "current answer", session_id="sess-2")
+        self.provider.sync_turn("late prompt", "late answer", session_id="sess-1")
+        self.provider.on_session_end([])
+        self.drain()
+        self.assertEqual(self.fake.paths(), ["/api/sessions/init", "/api/sessions/summarize"])
+        self.assertEqual(self.fake.requests[0]["body"]["prompt"], "current prompt")
+        self.assertEqual(self.fake.requests[1]["body"]["last_assistant_message"], "current answer")
+
     def test_a_session_is_closed_once(self):
         self.provider.on_turn_start(1, "a prompt")
         self.provider.on_session_end([])
@@ -397,8 +409,71 @@ class ProviderTest(unittest.TestCase):
         self.drain()
         self.assertEqual(self.fake.requests[0]["body"]["cwd"], other)
 
+    def test_remote_workspace_follows_the_hermes_session_for_capture_and_recall(self):
+        runtime = types.ModuleType("agent.runtime_cwd")
+        runtime.resolve_agent_cwd = lambda: self.cwd  # Both workspaces are missing on the gateway.
+        with mock.patch.dict(sys.modules, {"agent.runtime_cwd": runtime}):
+            for turn, workspace in enumerate(("/remote/shop", r"D:\repos\billing"), 1):
+                runtime.scoped_session_cwd = mock.Mock(return_value=workspace)
+                self.provider.on_turn_start(turn, "Check the release notes")
+                self.provider.on_memory_write("add", "memory", "Run tests before releasing")
+                self.drain()
+                self.provider.system_prompt_block()
+                self.provider.prefetch("Which checks do we run before a release?")
+
+                prompt, note, context, search = self.fake.requests
+                for request in (prompt, note, search):
+                    self.assertEqual(request["body"]["cwd"], workspace)
+                self.assertIn("cwd=" + client_module.urllib.parse.quote(workspace, safe=""), context["path"])
+                self.fake.requests.clear()
+
+    def test_scoped_workspace_keeps_exact_directory_exclusions(self):
+        runtime = types.ModuleType("agent.runtime_cwd")
+        runtime.scoped_session_cwd = lambda: self.cwd + "/./"
+        runtime.resolve_agent_cwd = lambda: self.cwd
+        client = client_module.ClaudeMemClient(client_module.Config(self.fake.base, excluded_projects=self.cwd))
+        provider = claude_mem.ClaudeMemMemoryProvider(client=client)
+        self.addCleanup(provider.shutdown)
+        provider.initialize("excluded", cwd=self.cwd)
+        with mock.patch.dict(sys.modules, {"agent.runtime_cwd": runtime}):
+            provider.on_turn_start(1, "test")
+            provider.system_prompt_block()
+            self.assertTrue(client.flush(5.0))
+        self.assertEqual(self.fake.requests, [])
+
+    def test_missing_or_relative_workspace_keeps_the_runtime_directory(self):
+        runtime = types.ModuleType("agent.runtime_cwd")
+        runtime.resolve_agent_cwd = lambda: self.cwd
+        runtime.scoped_session_cwd = mock.Mock(side_effect=["", "relative", RuntimeError()])
+        with mock.patch.dict(sys.modules, {"agent.runtime_cwd": runtime}):
+            for _ in range(3):
+                self.assertEqual(claude_mem._resolve_cwd("hint"), self.cwd)
+
 
 class SenderShutdownTest(unittest.TestCase):
+    def test_idle_sender_releases_the_last_capture(self):
+        client = client_module.ClaudeMemClient(client_module.Config("http://localhost"))
+        self.addCleanup(client.close)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                captured = threading.Event()
+                ref = weakref.ref(captured)
+                ran = threading.Event()
+
+                def job(payload=captured):
+                    payload.set()
+                    ran.set()
+                    if fail:
+                        raise RuntimeError("failed write")
+
+                client._enqueue(job)
+                del job, captured
+                self.assertTrue(client.flush(2.0))
+                self.assertTrue(ran.is_set())
+                gc.collect()
+                self.assertIsNone(ref())
+
+
     def test_full_queue_shutdown_retires_unsent_work_and_stops_the_sender(self):
         fake = FakeClaudeMem()
         self.addCleanup(fake.close)
@@ -423,6 +498,23 @@ class SenderShutdownTest(unittest.TestCase):
             release.set()
             client.close(timeout=0.05)
             client._thread.join(1.0)
+
+    def test_full_queue_skips_tool_and_note_snapshots(self):
+        client = client_module.ClaudeMemClient(client_module.Config("http://localhost"), queue_size=1)
+        started, release = threading.Event(), threading.Event()
+        try:
+            client._enqueue(lambda: (started.set(), release.wait(3.0)))
+            self.assertTrue(started.wait(1.0))
+            client._enqueue(lambda: None)
+            with mock.patch.object(client_module, "text_of") as encode, \
+                    mock.patch.object(client_module.copy, "deepcopy") as snapshot:
+                client.record_tool("session", REPO, "terminal", {}, {"large": "result"})
+                client.save_note("session", REPO, "text", "title", {"large": "metadata"})
+                encode.assert_not_called()
+                snapshot.assert_not_called()
+        finally:
+            release.set()
+            client.close()
 
     def test_capture_after_completed_shutdown_is_not_accepted(self):
         fake = FakeClaudeMem()
@@ -744,6 +836,11 @@ class CheckoutProjectTest(unittest.TestCase):
     def git(self, *args):
         import subprocess
         subprocess.run(["git", *args], check=True, capture_output=True)
+
+    def test_remote_windows_workspace_uses_the_folder_name_for_hosted_memory(self):
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(client_module.checkout_project(r"D:\repos\billing"), "billing")
+            self.assertEqual(client_module.checkout_project(r"\\host\share\inventory"), "inventory")
 
     def test_keys_match_the_claude_code_hooks_in_path_mode(self):
         root = tempfile.mkdtemp(prefix="hermes-keys-")

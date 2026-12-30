@@ -4,11 +4,14 @@ import { UNSEGMENTED_SCRIPT } from '../../shared/search-terms.js';
 // Match one path segment at a time. No filesystem traversal or user-generated regex.
 // '*' and '?' stay inside a segment. Only a whole '**' can span directories.
 function segmentMatches(pattern: string, value: string): boolean {
+  // Both '?' and the next match attempt after '*' advance by one Unicode code point.
+  const nextCharacter = (index: number) => index + (value.codePointAt(index)! > 0xffff ? 2 : 1);
   let i = 0, j = 0, star = -1, retry = 0;
   while (j < value.length) {
     if (pattern[i] === '*') { star = i++; retry = j; }
-    else if (pattern[i] === '?' || pattern[i] === value[j]) { i++; j++; }
-    else if (star >= 0) { i = star + 1; j = ++retry; }
+    else if (pattern[i] === '?') { i++; j = nextCharacter(j); }
+    else if (pattern[i] === value[j]) { i++; j++; }
+    else if (star >= 0) { i = star + 1; retry = nextCharacter(retry); j = retry; }
     else return false;
   }
   return /^\**$/.test(pattern.slice(i));
@@ -47,11 +50,13 @@ const pathChar = /[^\s`"'“”‘’<>()[\]{},;，。；、：！？]/u;
 const routeName = /[\p{L}\p{M}\p{N}_.-]+/u.source;
 const group = String.raw`\(${routeName}\)(?=[/\\])`;
 const param = String.raw`\[(?:\[${routeName}\]|${routeName})\](?=[/\\]|\.[\p{L}\p{N}_])`;
+// Next.js prefixes the intercepted segment itself, as in (.)photo/ or (..)(..)[id]/.
+const interception = String.raw`(?<=^|[\s/\\])(?:\(\.{1,3}\)|\(\.\.\)\(\.\.\))(?=${routeName}[/\\]|${param})`;
 // Scripts written without spaces, and Korean particles, run straight on from a path: `src/a.tsとsrc/b.tsを`.
 // A run right after a slash starts a real name (`src/ui/日本card.tsx`), so a path is never split there.
 const unspacedRun = new RegExp(`(?<![/\\\\]|${UNSEGMENTED_SCRIPT.source})${UNSEGMENTED_SCRIPT.source}+`, 'u');
 const unspacedTail = new RegExp(`(?<=\\w)${UNSEGMENTED_SCRIPT.source}+$`, 'u');
-const promptTokens = new RegExp(`${quotedPath.source}|(?:${pathChar.source}|${group}|${param})+`, 'gu');
+const promptTokens = new RegExp(`${quotedPath.source}|(?:${pathChar.source}|${group}|${param}|${interception})+`, 'gu');
 
 // Blank out Markdown emphasis: `**src/a.ts**`, `*Change src/a.ts* please`. As in
 // Markdown, an opening run of asterisks pairs with an equal closing run in the

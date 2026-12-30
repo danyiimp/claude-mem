@@ -10,11 +10,11 @@
  *    `api` look common and break the discriminating-token veto.
  */
 
+import { foldCase } from '../../shared/fold-case.js';
+
 /** Canonicalize case/Unicode, retain letters, numbers and meaningful marks, collapse punctuation/whitespace. */
-export function normalizeTitle(s: string | null | undefined): string {
-  const normalized = (s ?? '')
-    .normalize('NFC')
-    .toLowerCase()
+export function normalizeTitle(s: string | null | undefined, fold: (text: string) => string = foldCase): string {
+  const normalized = fold(s ?? '')
     .replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -31,8 +31,16 @@ export function normalizeTitle(s: string | null | undefined): string {
 export function exactTitleMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   const norm = normalizeTitle(a);
   if (!norm || norm !== normalizeTitle(b)) return false;
+  // A prefix ! can move between plain words that the identifier check ignores.
+  // Keep the operator between its normalized operands, but ignore prose exclamations.
+  const prefixNot = /(?:\(|=>|&&|\|\|)\s*(!+)(?=\s*[\p{L}\p{N}_$(])/u;
+  if (prefixNot.test(a ?? '') || prefixNot.test(b ?? '')) {
+    const conditions = (value: string | null | undefined) =>
+      (value ?? '').split(prefixNot).map((part, i) => i % 2 ? part : normalizeTitle(part));
+    if (JSON.stringify(conditions(a)) !== JSON.stringify(conditions(b))) return false;
+  }
   const identifiers = (value: string | null | undefined): string[] =>
-    ((value ?? '').normalize('NFC').toLowerCase().trim()
+    (foldCase(value ?? '').trim()
       // Whole-title bold markup spanning words is presentation. Do not strip
       // underscores from a single code token such as Python's __init__.
       .replace(/^__([\s\S]*\s[\s\S]*)__$/u, '$1')
@@ -61,8 +69,7 @@ export function exactTitleMatch(a: string | null | undefined, b: string | null |
 
 /** Whitespace-only split + lowercase; preserves compound identifiers as single tokens. */
 export function tokenizeWs(s: string | null | undefined): string[] {
-  return (s ?? '')
-    .toLowerCase()
+  return foldCase(s ?? '')
     .trim()
     .split(/\s+/)
     .filter(Boolean);

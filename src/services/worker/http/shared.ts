@@ -18,6 +18,8 @@ import { resolveSessionMode } from '../session/session-mode.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
 import { isObserverCaptureEnabled } from '../../../shared/observer-capture.js';
 import { archiveTool, archiveReply } from '../archive-capture.js';
+import { isTopOfMindReobservation, TOP_OF_MIND_REOBSERVE_BACKUP } from '../../../shared/top-of-mind-reobserve.js';
+import type { Layer3Handoff, Layer3Reobservation } from '../../top-of-mind/layer3.js';
 import { isSessionMemoryFileCall } from '../../../shared/session-memory-file.js';
 import type { TranscriptTurn } from '../../../shared/archived-turn.js';
 import { keepTurnTranscript } from '../transcript-capture.js';
@@ -53,6 +55,12 @@ export interface IngestContext {
   hasPendingGeneratorStart?: (sessionDbId: number) => boolean;
   notifyReviewStackChanged?: () => void;
   ensureGeneratorRunning?: (sessionDbId: number, source: string) => void | Promise<void>;
+  /**
+   * A turn's archive is complete (its reply was archived at Stop). Top of mind's
+   * layer 3 schedules one background check of the turn (top-of-mind/layer3.ts).
+   * Called synchronously and never awaited; it never throws.
+   */
+  onTurnArchived?: (turn: { sessionDbId: number; contentSessionId: string; promptNumber: number; platformSource: string }) => void;
 }
 
 let ctx: IngestContext | null = null;
@@ -110,6 +118,13 @@ export function requireIngestContext(): IngestContext {
  */
 export interface IngestHandoff {
   markHandedOff?: () => void;
+  /**
+   * In-process callers only (never an HTTP body or a spooled payload): file the
+   * event under this prompt of its session instead of the prompt current at its
+   * time. Top of mind's layer 3 names the missed turn, so that turn's <private>
+   * and request govern its re-observation however late the Stop arrived.
+   */
+  promptNumber?: number;
 }
 
 export type IngestResult =
@@ -786,7 +801,9 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
   try {
     sessionDbId = store.createSDKSession(payload.contentSessionId, project, '', undefined, platformSource, payload.eventOccurredAtEpochMs);
     if (cwd) store.setSessionCwd(sessionDbId, cwd, projectContext?.keySource);
-    promptNumber = store.getPromptNumberFromUserPrompts(payload.contentSessionId, sessionDbId, payload.enqueuedAtEpochMs);
+    promptNumber = typeof handoff.promptNumber === 'number' && Number.isSafeInteger(handoff.promptNumber) && handoff.promptNumber > 0
+      ? handoff.promptNumber
+      : store.getPromptNumberFromUserPrompts(payload.contentSessionId, sessionDbId, payload.enqueuedAtEpochMs);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message === 'session_deleted') {
@@ -816,6 +833,21 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
 
   if (missingCodexPrompt(store, sessionDbId, promptNumber, platformSource, payload.unconfirmedCodexPromptId)) {
     return { ok: true, status: 'skipped', reason: 'codex_prompt_unavailable' };
+  }
+
+  // OpenClaw names the session for the agent, but reports the tool's working
+  // folder as cwd. Keep the receipt and its observation in the same project,
+  // even if another prompt changes the active project while the tool is queued.
+  let captureProject = project;
+  if (platformSource === 'openclaw') {
+    const activeProject = sessionManager.getSession?.(sessionDbId)?.project;
+    captureProject = activeProject && activeProject !== 'unknown'
+      ? activeProject
+      : store.getSessionById(sessionDbId)?.project || project;
+    if (captureProject !== project) {
+      const hold = await teamAppGate(payload.mcpToolName ?? payload.toolName, platformSource, captureProject, settings);
+      if (hold) return { ok: true, status: 'skipped', reason: `team_app_${hold}` };
+    }
   }
 
   if (!trackedTool && privacy.prompt.trim() && isPublicWorkStateTurn(store.db, telemetryAttribution)) {
@@ -877,11 +909,12 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
         toolUseId: payload.toolUseId,
         contentSessionId: payload.contentSessionId,
         sessionDbId,
-        project,
+        project: captureProject,
         platformSource,
         toolName: payload.toolName,
         toolInput: cleanedToolInput,
-        toolResponse: cleanedToolResponse,
+        // Layer 3's re-observation: the row links the observer's observation back to it; the archived page stays in the archive only.
+        toolResponse: isTopOfMindReobservation(payload.toolName) ? TOP_OF_MIND_REOBSERVE_BACKUP : cleanedToolResponse,
         cwd: cwd || null,
         promptNumber,
         agentType: typeof payload.agentType === 'string' ? payload.agentType : null,
@@ -983,7 +1016,7 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     });
   }
   const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
-    ...(platformSource === 'codex' && projectContext?.primary ? { captureProject: project } : {}),
+    ...(platformSource === 'openclaw' || (platformSource === 'codex' && projectContext?.primary) ? { captureProject } : {}),
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
     tool_response: cleanedToolResponse,
@@ -1014,6 +1047,29 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
   return { ok: true, sessionDbId };
 }
 
+
+/**
+ * Top of mind's layer 3 hands a re-observation to the observer here: one tool
+ * event through ingestObservation, the same ingest and queue every
+ * PostToolUse event takes, so the observer re-observes the archived work under
+ * its own rules (provider, quota cooldown, capture off switch, <private>,
+ * excluded projects and tools) and writes the observation itself.
+ */
+export async function reobserveThroughObserver(input: Layer3Reobservation): Promise<Layer3Handoff> {
+  // Filed under the missed turn by number, never by time: a late Stop, a private next prompt or a
+  // later prompt dated earlier cannot move it to another turn. That turn's own <private> decides.
+  const store = requireIngestContext().dbManager.getSessionStore();
+  const sessionDbId = store.findSessionDbIdByContentSessionId(input.contentSessionId, input.platformSource);
+  if (sessionDbId === null) return { queued: false, reason: 'unknown_session' };
+  if (!store.getUserPrompt(input.contentSessionId, input.promptNumber, sessionDbId)?.trim()) return { queued: false, reason: 'private' };
+  const result = await ingestObservation({
+    contentSessionId: input.contentSessionId, platformSource: input.platformSource, toolName: input.toolName,
+    toolInput: input.toolInput, toolResponse: input.toolResponse, toolUseId: input.toolUseId,
+    ...(input.cwd ? { cwd: input.cwd } : {}),
+  }, { promptNumber: input.promptNumber });
+  if (!result.ok) return { queued: false, reason: result.reason };
+  return 'status' in result ? { queued: false, reason: result.reason } : { queued: true };
+}
 
 /**
  * Outcome of the session-scoped ingests (summarize, session end). `unknown_session`
@@ -1134,6 +1190,12 @@ export async function ingestSummarize(
   });
   if (privacy.prompt.trim() && cleanedLastAssistantMessage) {
     archiveReply(store.db, settings, { sessionDbId, promptNumber }, cleanedLastAssistantMessage, payload.transcriptTurn);
+    // Layer 3: the turn can be re-read now. Only a turn whose ask wrote a real miss is ever re-observed.
+    try { deps.onTurnArchived?.({ sessionDbId, contentSessionId, promptNumber, platformSource }); }
+    catch (error) {
+      logger.debug('SESSION', 'Top of mind layer 3 could not schedule this turn', { sessionId: sessionDbId },
+        error instanceof Error ? error : new Error(String(error)));
+    }
   }
   if (payload.enqueuedAtEpochMs !== undefined && isExpiredObserverEvent(payload.enqueuedAtEpochMs)) {
     return { status: 'skipped', reason: 'expired_live_capture' };
@@ -1144,11 +1206,19 @@ export async function ingestSummarize(
       sessionManager.setObserverClaudeConfigDir(sessionDbId, observerClaudeConfigDir);
     }
   }
+  const gitHead = sanitizeGitHeadFields(payload.branch, payload.commitSha);
   const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd,
-    sanitizeGitHeadFields(payload.branch, payload.commitSha), privacy.prompt);
+    gitHead, privacy.prompt);
   if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
+
+  // Match the queued summary. A delayed Codex Stop can name an older checkout,
+  // and the active session can move again while the generator starts.
+  const observe = shouldObserveConversation(settings);
+  const captureProject = observe && platformSource === 'codex'
+    ? (requestCwd ? getProjectContext(payload.cwd).primary : sessionManager.getSession?.(sessionDbId)?.project)
+    : undefined;
 
   await ensureGeneratorRunning?.(sessionDbId, 'summarize');
 
@@ -1156,7 +1226,7 @@ export async function ingestSummarize(
 
   // TITANS: one live conversation-observation request for this turn, never
   // awaited, never queued. Its own gates skip it when off, busy or unhealthy.
-  if (shouldObserveConversation(settings)) {
+  if (observe) {
     void observeConversationTurn(
       {
         store,
@@ -1165,7 +1235,7 @@ export async function ingestSummarize(
         // The session's own mode (project or GStack), so its concepts match what startup reads back.
         mode: () => resolveSessionMode(sessionManager.getSession?.(sessionDbId)),
       },
-      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage },
+      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage, gitHead, captureProject },
     ).catch(error => {
       logger.warn('SESSION', 'Conversation observation skipped after an error', { sessionId: sessionDbId },
         error instanceof Error ? error : new Error(String(error)));

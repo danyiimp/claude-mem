@@ -4,7 +4,182 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [18.1.2] - 2026-12-29
+
+### Live capture keeps working with a large history
+
+18.1.1 kept the worker answering, but with a very large history it was still busy counting past turns long after your first session ended, and most new activity in that time was not saved.
+
+- **The worker no longer counts past turns by itself.** To see the count, run `npx claude-mem observer backfill-titans`.
+- **A count or backfill you start yourself now takes breaks**, so live capture can get through while it runs.
+- Thanks to @AlexanderKrum666 for testing 18.1.1 on a 2 GB history and measuring what was lost. (#8473, for #8430)
+
+If you turned off updates or went back to 18.0.1 because of this, 18.1.2 is the version to try.
+
+### Privacy
+
+- More keys and tokens are redacted: Mapbox, Mailgun, Gemini, Slack browser sessions and new GitHub App tokens. (#8425, #8426, thanks @sameerkali; #8435, #8436, #8437, thanks @SakethKarumanchi)
+- The gateway redacts passwords in URLs that have no username or contain an `@`. (#8429, thanks @Ethan-Wang-dev)
+- Cleaned stories leave out phone numbers from any country and passwords written as "is:" or "was:". (#8438, thanks @SakethKarumanchi; #8414, thanks @Ethan-Wang-dev)
+- Your public page no longer offers private sections whose heading only contains a matching word, such as "Workouts". (#8440, thanks @SakethKarumanchi)
+
+### Search and code reading
+
+- Folder searches match Windows network shares whatever the case, and paths copied from Windows work on Mac and Linux. (#8465, #8443, thanks @liugedragon)
+- Smart search keeps symbols in repositories with hundreds of files. (#8444, thanks @praffulomg)
+- `.C` and `.H` files are read as C++, and a decorated field no longer sticks to the member below it. (#8459, thanks @liugedragon; #8445, thanks @praffulomg)
+- The viewer shows the matching text for searches that mix scripts. (#8451, thanks @liugedragon)
+- The timeline rejects malformed observation IDs instead of reading them as dates. (#8446, thanks @liugedragon)
+- The repo index counts files with special names or merge conflicts correctly, and no longer repeats paths. (#8454, #8463, thanks @liugedragon; #8457, thanks @liuyinchu)
+
+### Codex, OpenClaw, Hermes and Kimi
+
+- Codex: forked conversations are archived whole, and forks, restarts and imports keep the right turn. (#8464, thanks @Ethan-Wang-dev; #8449, #8450, thanks @JennyMa11; #8422, thanks @xqnode)
+- Codex: file context works for routes that start with `+`. (#8448, thanks @liugedragon)
+- OpenClaw: agents that share a channel keep separate sessions after a restart. (#8461, thanks @JennyMa11)
+- OpenClaw: install allows conversation hooks and remembers the memory plugin it replaces, and uninstall cleans up its allow entry. (#8410, #8411, #8412, thanks @GGGODLIN)
+- OpenClaw: `/claude-mem-timeline` reads a single depth as the number of entries before. (#8428, thanks @Ethan-Wang-dev)
+- Hermes: a full queue no longer costs extra work, and late turns after a session switch are ignored. (#8452, #8453, thanks @Afloat16)
+- Kimi: lookups stay within the current turn. (#8409, thanks @GGGODLIN)
+
+### Other fixes
+
+- Top of mind: a title or a rule's place can be cleared, and importing the same file again writes nothing. (#8462, thanks @Ethan-Wang-dev)
+- Viewer: `/` no longer takes focus from an open image, session times stay distinct when clocks go back, and nested project paths stay distinct on Windows. (#8460, #8424, #8458, thanks @liugedragon)
+- My Work: finished tasks and work-state calls are credited to the right conversation and agent. (#8413, thanks @GGGODLIN; #8441, thanks @liugedragon)
+- Work view: a Chinese or Japanese request's title ends at its first sentence. (#8439, thanks @SakethKarumanchi)
+- Cost report: only the time inside the report's window counts, and merges and releases after a heredoc are found. (#8466, thanks @liugedragon; #8433, thanks @SakethKarumanchi)
+- Bug reports show session counts and installed versions again. (#8432, #8434, thanks @SakethKarumanchi)
+- Projects: the project name follows a changed git origin, and Grok Bot agents named in non-Latin scripts get their own projects. (#8447, thanks @liugedragon; #8442, thanks @amirhsi)
+- Standup no longer sees agreement that isn't there in files with Windows line endings. (#8420, thanks @liugedragon)
+- Cowork search uses the whole query when `--limit` is left out. (#8431, thanks @SakethKarumanchi)
+- Telegram messages format project names in backticks correctly, and the gateway accepts more valid YAML. (#8423, thanks @xqnode; #8427, thanks @Ethan-Wang-dev)
+
+## [18.1.1] - 2026-12-29
+
+### The worker keeps answering with a large history
+
+In 18.1.0, the first session to finish after a start made the worker count every past turn in one go. With a large history it stopped answering, used a full CPU core, and did the same again after each restart.
+
+- **The worker now stays responsive while it counts**, and the count itself is much faster. It still sends nothing to a model.
+- Thanks to @AlexanderKrum666 for a report precise enough to find it. (#8455, for #8430)
+
+### Privacy
+
+- Private text and secrets are stripped from imported Claude Code memories and from GBrain pages before they are cut to length. (#8402, #8403, thanks @xqnode)
+- More secrets are redacted in sync diagnostics and iMessage text. (#8418, #8419, thanks @xqnode)
+
+### Search and memory
+
+- Date-ordered search with a type filter no longer repeats results across pages. (#8404, thanks @liugedragon)
+- A single Chinese character can be found in archived conversations. (#8417, thanks @liugedragon)
+- Top of mind shows every match the model names, the same as cmem.ai. (#8399)
+- Importing prompts without a matching local session is refused with an error. (#8401, thanks @liugedragon)
+
+### Other fixes
+
+- The installer and `doctor` say when Claude-Mem has no login to write notes with. (#8388)
+- Folder context is regenerated under the checkout's own project. (#8408, thanks @liugedragon)
+- Pinning a decision suggests the newest checkout. (#8398, thanks @liugedragon)
+- Rules match Next.js intercepting routes such as `@modal/(.)photo`. (#8405, thanks @Oscar-Williams)
+- `timeline-report` and `weekly-digests` find the project name from a subdirectory. (#8406, thanks @Aman4563)
+- The gateway respects `GEMINI_CLI_HOME`, and puts back masked values when a model drops their braces in a plain JSON reply. (#8415, #8416, thanks @Ethan-Wang-dev)
+
+## [18.1.0] - 2026-12-29
+
+### Personal AI stories & short films
+
+- **Share stories on `my-space.ai`** cleaned up or as they are, and turn a story into a short film drawn by your own Claude. (#8363, #8377)
+- **Better Personal AI defaults:** Plays the public YouTube upload of the film, reads "family excluded" as a no, classifies 24-hour times and time ranges cleanly, and adds first entries under existing section wording. (#8354, #8358, #8360, #8384)
+
+### Top of mind & memory quality
+
+- **Layer 3 re-observation:** Real memory misses now re-observe automatically through your configured observer with no daily cap or wait, and file under the missed turn by number. (#8244, #8356, #8364, #8369)
+- **No silent count cuts & broader agent support:** Rules, tools, and graph nodes are no longer cut off by count limits, and Gemini and Codex both get Top of Mind. (#8385)
+- **Source-attributed rules & limits:** Planned-work limits require a source, observations record whose limit they capture, and rules in `CLAUDE.md` only count as yours where your own words ask for them. (#8366, #8373)
+
+### TeamBrain, multi-client parity & observers
+
+- **TeamBrain Phase 2C parity:** Consistent My Work and TeamBoard behavior across Windsurf and OpenClaw, with OpenClaw sending the local API token on TeamBrain requests and no longer creating an exclusive `plugins.allow` list on install. (#8081, #8350, #8379, #8382)
+- **Observer reliability & presets:** Added a Wafer preset for OpenAI-compatible observers, auto-fallback to `models_cache.json` when Codex rejects a configured model, and history replay / TITANS backfill / `import chats --apply` now always use your configured observer instead of assuming Ollama. (#8362, #8370, #8371, #8393)
+
+### Privacy, security & reliability fixes
+
+- **Stronger privacy & origin guards:** Strips `<private>` text and secrets from imported Top-of-Mind graphs, removes private text from saved Bash output before truncating, keeps replies to wholly private prompts out of summaries, and guards semantic context and transcript endpoints against foreign browser origins. (#8331, #8332, #8381, #8391, #8392)
+- **Installer & updater hardening:** Validates staged dependencies before stopping a working install, honors configured proxies when downloading Bun and `uv`, tolerates short Windows locks after probing Bun, distinguishes first installs from updates when Bun setup aborts, and keeps Cloud Sync approval visible during onboarding. (#7606, #7639, #7817, #8138, #8305, #8306)
+- **Search, timeline & client fixes:** Fixes cost-report completion accounting, worktree task closing, Unicode `?` file pattern matching, Windows forward-slash and composed/decomposed search highlighting, GitHub line-anchor file lookups, Endless Mode compaction in Claude Code, and Hermes/account-switch worker recovery. (#8326–#8345, #8352, #8353, #8361, #8368, #8374, #8376, #8378, #8383, #8386, #8389, #8390, #8395)
+
+## [18.0.1] - 2026-12-28
+
+### Memory comes back by itself on macOS
+
+A worker that has been running for a long time on a Mac can lose its connection to the keychain. From then on it can't read your Claude login, and nothing is saved, even though you are still signed in.
+
+- **The next prompt in Claude Code now replaces that worker**, and saving resumes. This happens at most once per outage, and only when macOS confirms the connection is gone. Work from the outage is not sent again.
+- **The notice gives the right steps.** In this case `npx claude-mem restart` doesn't help, because the old worker starts the new one. The notice now says to run `npx claude-mem stop`, then `npx claude-mem start`.
+- In Codex, the worker is replaced when a file is read, not on the prompt.
+- If you set `CLAUDE_MEM_WORKER_AUTOSTART=false`, your worker is left alone and the notice tells you what to do.
+
+Thanks to @TheGuyDangerous for finding the cause and fixing it, and to @kibumpark300-hue and @balaliss for the reports. (#8325, for #5250)
+
+## [18.0.0] - 2026-12-28
+
+### Personal AI: type `/me`
+
+Claude-Mem has always remembered your work. Now it can know you: your stories, the people who matter to you, and what you like and how that changed. It lives in a folder of plain files on your own computer, and you decide what it may look at. (#8320)
+
+- **Open it** with `/me` in Claude Code, `$claude-mem:me` in Codex, or `npx claude-mem me` in a terminal. Your page opens at `http://localhost:<port>/me`. Until you start yours, it shows an example, and its first story has the film.
+- **Nothing is read until you say so.** There are 35 parts of a life to open, close or lock, and one line answers all of them: "everyday, no family, never money". The private side opens only when you name a part.
+- **It works from what you already have.** With your yes, Claude goes through the old mail, chats, pages and folders you choose, and writes down what it finds with dates. A new taste sits beside the old one instead of replacing it.
+- **Your stories have pictures.** Your own photos come first. For the rest you choose free Unsplash photos, simple drawings, your ChatGPT plan through Codex, or your own image key. Only a few plain words for each scene leave your computer.
+- **It comes along.** Put `me.md` in top of mind, and asking for dinner in any project brings up what you like. Locked parts stay out.
+- **An invitation** shows in Claude Code and Codex at most four times, a day apart, in place of the Wrapped one. **Watch** plays the film right there. Close it once, or run `npx claude-mem me hide`, and it's gone for good. `/2026` still opens your Wrapped.
+
+[How it works](https://docs.claude-mem.ai/usage/personal-ai)
+
+### Top of mind
+
+- The rules and tools you keep coming back to are kept as observations, and what fits a prompt is picked from one cached list. (#8225)
+
+### Codex, OpenCode and other agents
+
+- Subagents: their findings, summaries and replies stay with the right session, branch and turn. (#8241, #8247, #8269, #8270, #8274, #8279, #8289, #8291 by @JennyMa11, #8298 by @LuckVd)
+- Codex: a failed prompt submit no longer files later findings under the wrong prompt. (#8322 by @Puipipi)
+- OpenCode, Pi and DSH keep memory to the Git branch you have checked out, also when its name holds unusual spaces. (#8245, #8257, #8264, #8266, #8277 by @JennyMa11, #8271 by @Wrestle7, #8324 by @Afloat16)
+- A HaryAI preset for the OpenAI-compatible provider, and fewer calls at once to bridges on your own computer. (#8285 by @sunsiyuan, #8226 by @Screddyice)
+- Messages between agents stay out of your own turns. (#8284 by @JennyMa11, #8286 by @LuckVd)
+
+### Search and memory
+
+- Chinese, Japanese and Korean words are found in archived conversations, and so are file names with accents saved in another form. (#8310, #8316 by @Elifanny)
+- Exact paths and file names come before partial matches, Greek prefixes match, and searches by date keep their keyword scores. (#8287, #8309, #8272 by @liugedragon)
+- A date limit given as a month or a year covers all of it. (#8319 by @Elifanny)
+- Substring search and neighbor lookups read less. (#8313 by @vieGPT, #8304 by @liugedragon)
+- Replies from memory tools stay within their size and keep the answer. (#8275, #8288 by @hyofeng, #8262, #8282 by @JennyMa11, #8280 by @liuyinchu)
+- Changing a filter refreshes the memory a new session starts with, and a retry keeps the main agent's findings. (#8263, #8265 by @JennyMa11)
+- Imported memories keep their branch, commit and thread. (#8267 by @liugedragon, #8299 by @praffulomg)
+
+### My Work and the viewer
+
+- Request titles are whole: from bash, after a list or a code block, and past an abbreviation. (#8307, #8308, #8314 by @Kelpy2004, #8237 by @mihirr-spec)
+- Subagents stay visible, and their work state links to the request that started them. (#8239, #8250, #8254, #8256, #8261 by @JennyMa11)
+- Swiping, typing with an input method, keyboard focus, menus and copying behave. (#8258 by @HEOJUNFO, #8242, #8259, #8268, #8273, #8283 by @liugedragon)
+- Settings search works in Turkish, files with the same short path are told apart, Windows files are found by the path you see, and errors in the log stay visible. (#8243 by @shuhuNB515, #8238, #8246, #8249, #8253, #8323 by @liugedragon)
+- Faster pages. (#8240, #8251, #8318 by @liugedragon, #8252 by @ningy904-debug)
+
+### Safety
+
+- Other websites can't read the context preview, the hosted viewer blocks recovery reads, and Windows agent detection ignores the current folder. (#8292, #8293, #8297 by @DeryFerd)
+- The sync service checks sizes, addresses and media before it uses them. (#8296, #8300, #8301 by @DeryFerd)
+- A live lock in the Wire Gateway is never taken for an abandoned one. (#8248)
+
+### Everything else
+
+- Exports keep sessions in order. (#8321 by @liugedragon)
+- Command line: top-of-mind files with a byte order mark, project filters in exports, extra backup arguments and Codex listing times are handled. (#8255, #8260, #8312, #8315 by @liugedragon)
+- Edits to `CLAUDE.md` on Windows land in the right folder across letter case. (#8302 by @liugedragon)
+- Setup and the installer follow cmem.ai's wording about cards. (#8311, #8317)
+- Cleaner internals and steadier tests. (#8294, #8295 by @DeryFerd, #8278 by @hyofeng, #8276)
 
 ### Already in 17.21.0, credited here
 

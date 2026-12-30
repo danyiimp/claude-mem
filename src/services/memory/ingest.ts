@@ -43,6 +43,24 @@ import { expandHome } from '../../shared/expand-home.js';
 import { cwdToDashed } from '../context/ObservationCompiler.js';
 import { getProjectContext } from '../../utils/project-name.js';
 import { retainTextHeadTail } from '../../shared/text-truncation.js';
+import { getRedactionConfig, redactSensitive } from '../../utils/redaction.js';
+import { TAG_NAMES, removeTagBlocks, stripMemoryTags } from '../../utils/tag-stripping.js';
+
+function cleanOptional(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const cleaned = stripMemoryTags(value);
+  return cleaned.length ? cleaned : undefined;
+}
+
+/**
+ * Strip memory tags and redact configured secrets from note prose without
+ * altering surrounding whitespace on clean notes, so existing content_hash
+ * replay deduplication and stored note formatting remain byte-for-byte intact.
+ */
+function cleanBody(value: string): string {
+  const withoutTags = removeTagBlocks(value, TAG_NAMES);
+  return redactSensitive(withoutTags, getRedactionConfig()).redacted;
+}
 
 const MD_EXT = '.md';
 const JSONL_EXT = '.jsonl';
@@ -395,7 +413,18 @@ async function readMemoryDir(memoryDir: string): Promise<MemoryDirRef> {
       }
 
       const raw = readFileSync(fd, 'utf-8');
-      const { frontmatter, body } = parseMemoryFrontmatter(raw);
+      const parsed = parseMemoryFrontmatter(raw);
+      // Imported notes bypass the hook/observer capture path and can be synced,
+      // so private blocks and redacted secrets come out before deriving titles,
+      // dry-run counts, empty-body skips, and truncation.
+      const frontmatter: MemoryFrontmatter = {
+        ...parsed.frontmatter,
+        name: cleanOptional(parsed.frontmatter.name),
+        description: cleanOptional(parsed.frontmatter.description),
+        type: cleanOptional(parsed.frontmatter.type),
+        originSessionId: cleanOptional(parsed.frontmatter.originSessionId),
+      };
+      const body = cleanBody(parsed.body);
       const isIndex = name === INDEX_FILE;
       const fileRef: MemoryFileRef = {
         filePath,
@@ -483,6 +512,12 @@ export async function scanMemorySource(source: string, options: ScanOptions = {}
   }
 }
 
+/** Apply the same exclusions before counting a note or sending it to storage. */
+function memorySkipReason(ref: MemoryDirRef, file: MemoryFileRef, options: MemoryIngestOptions): string | undefined {
+  if (options.requireCwd && !ref.cwd) return 'cwd-unresolved';
+  if (!file.body.trim()) return 'empty-body';
+}
+
 // ───────────────────────────── dry-run ──────────────────────────────
 
 export interface MemoryDirCounts {
@@ -491,6 +526,7 @@ export interface MemoryDirCounts {
   cwd?: string;
   cwdResolved: boolean;
   files: number;
+  observations: number;
   indexSkipped: boolean;
   bytes: number;
   /** Files that could not be read; a real ingest reports them as failed. */
@@ -502,11 +538,13 @@ export interface MemoryDirCounts {
 export interface MemoryDryRunReport {
   source: string;
   all: boolean;
+  requireCwd: boolean;
   dirs: MemoryDirCounts[];
   totals: {
     dirs: number;
-    /** One observation per non-index file (the store count — NO Haiku). */
     files: number;
+    /** Notes that reach storage, before content-hash deduplication. */
+    observations: number;
     bytes: number;
     cwdUnresolved: number;
     unreadable: number;
@@ -516,30 +554,35 @@ export interface MemoryDryRunReport {
 
 /**
  * Enumerate + parse every memory dir under `source` and report what a real
- * ingest WOULD store. No DB, no Haiku — memory is stored mechanically, so the
- * file count IS the observation count (modulo content-hash dedup at store time).
+ * ingest WOULD store. No DB, no Haiku — dedup is only known at store time.
  */
-export async function dryRunMemorySource(source: string, options: ScanOptions = {}): Promise<MemoryDryRunReport> {
+export async function dryRunMemorySource(source: string, options: MemoryIngestOptions = {}): Promise<MemoryDryRunReport> {
   const refs = await scanMemorySource(source, options);
-  const dirs: MemoryDirCounts[] = refs.map(ref => ({
-    encodedName: ref.encodedName,
-    project: ref.project,
-    cwd: ref.cwd,
-    cwdResolved: !!ref.cwd,
-    files: ref.files.length,
-    indexSkipped: !!ref.indexFile,
-    bytes: ref.files.reduce((n, f) => n + f.bytes, 0),
-    unreadable: ref.unreadable.length,
-    skipped: ref.skipped.length,
-  }));
+  const dirs: MemoryDirCounts[] = refs.map(ref => {
+    const notes = ref.files.filter(file => !memorySkipReason(ref, file, options));
+    return {
+      encodedName: ref.encodedName,
+      project: ref.project,
+      cwd: ref.cwd,
+      cwdResolved: !!ref.cwd,
+      files: ref.files.length,
+      observations: notes.length,
+      indexSkipped: !!ref.indexFile,
+      bytes: notes.reduce((n, file) => n + Buffer.byteLength(file.body), 0),
+      unreadable: ref.unreadable.length,
+      skipped: ref.skipped.length,
+    };
+  });
 
   return {
     source: expandHome(source),
     all: !!options.all,
+    requireCwd: !!options.requireCwd,
     dirs,
     totals: {
       dirs: dirs.length,
       files: dirs.reduce((n, d) => n + d.files, 0),
+      observations: dirs.reduce((n, d) => n + d.observations, 0),
       bytes: dirs.reduce((n, d) => n + d.bytes, 0),
       cwdUnresolved: dirs.filter(d => !d.cwdResolved).length,
       unreadable: dirs.reduce((n, d) => n + d.unreadable, 0),
@@ -565,17 +608,19 @@ export function formatMemoryDryRunReport(report: MemoryDryRunReport): string {
   for (const d of report.dirs) {
     const cwdTag = d.cwdResolved ? d.project : `${d.project} (cwd UNRESOLVED)`;
     lines.push(
-      `${cwdTag}: ${d.files} files → ${d.files} obs, ${proseBytes(d.bytes)}` +
+      `${cwdTag}: ${d.files} files → ${d.observations} obs, ${proseBytes(d.bytes)}` +
         (d.indexSkipped ? ', index skipped' : '')
     );
   }
   lines.push('');
   const t = report.totals;
   lines.push(
-    `TOTAL: ${t.dirs} memory dirs → ${t.files} files = ~${t.files} observations ` +
+    `TOTAL: ${t.dirs} memory dirs → ${t.files} files = ~${t.observations} observations ` +
       `(${proseBytes(t.bytes)} prose)`
   );
-  if (t.cwdUnresolved) {
+  if (t.cwdUnresolved && report.requireCwd) {
+    lines.push(`NOTE: ${t.cwdUnresolved} dir(s) skipped by --require-cwd because their cwd could not be resolved.`);
+  } else if (t.cwdUnresolved) {
     lines.push(
       `WARNING: ${t.cwdUnresolved} dir(s) had no sibling transcript to resolve cwd — ` +
         `project key is a best-effort guess and may not merge with live capture.`
@@ -655,12 +700,15 @@ export interface MemoryIngestReport {
  * a couple of lightweight `concepts` tags make imported memory searchable.
  */
 export function buildMemoryObservation(ref: MemoryDirRef, file: MemoryFileRef): MemoryObservationToStore {
-  const memoryType = file.frontmatter.type ?? 'topic';
+  const memoryType = cleanOptional(file.frontmatter.type) ?? 'topic';
   const concepts = ['memory-import', `memory-type:${memoryType}`];
-  const description = file.frontmatter.description?.trim();
-  const subtitle = description && description.length
+  const description = cleanOptional(file.frontmatter.description);
+  const subtitle = description
     ? retainTextHeadTail(description, 300, 0).head
     : `Imported memory (${memoryType})`;
+  const originSessionId = cleanOptional(file.frontmatter.originSessionId);
+  const titleSource = cleanOptional(file.title) ?? basename(file.fileName, MD_EXT);
+  const narrative = cleanBody(file.body);
 
   const metadata: Record<string, unknown> = {
     source: 'memory-import',
@@ -668,20 +716,20 @@ export function buildMemoryObservation(ref: MemoryDirRef, file: MemoryFileRef): 
     memoryType,
     encodedDir: ref.encodedName,
   };
-  if (file.frontmatter.originSessionId) metadata.originSessionId = file.frontmatter.originSessionId;
+  if (originSessionId) metadata.originSessionId = originSessionId;
   if (ref.cwd) metadata.cwd = ref.cwd;
 
   return {
     project: ref.project,
     type: 'discovery',
-    title: retainTextHeadTail(file.title, 200, 0).head,
+    title: retainTextHeadTail(titleSource, 200, 0).head,
     subtitle,
-    narrative: file.body,
+    narrative,
     concepts,
     metadata,
     createdAtEpoch: file.mtimeEpoch,
     sourceFile: file.fileName,
-    originSessionId: file.frontmatter.originSessionId,
+    originSessionId,
   };
 }
 
@@ -726,16 +774,10 @@ export async function ingestMemorySource(
       report.found++;
       const result: MemoryFileIngestResult = { project: ref.project, file: file.fileName, status: 'stored' };
 
-      if (options.requireCwd && !ref.cwd) {
+      const reason = memorySkipReason(ref, file, options);
+      if (reason) {
         result.status = 'skipped';
-        result.reason = 'cwd-unresolved';
-        report.skipped++;
-        report.files.push(result);
-        continue;
-      }
-      if (!file.body.trim()) {
-        result.status = 'skipped';
-        result.reason = 'empty-body';
+        result.reason = reason;
         report.skipped++;
         report.files.push(result);
         continue;

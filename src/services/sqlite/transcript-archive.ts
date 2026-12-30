@@ -31,7 +31,11 @@ export interface ArchiveHit extends Omit<ArchiveEvent, 'text'> {
 }
 interface Turn { sessionDbId: number; promptNumber: number; requireLivePrompt?: boolean }
 interface Scope { projects: string[]; platformSource?: string; limit?: number }
-interface Search extends Scope { query: string; dateStart?: number; dateEnd?: number }
+interface Search extends Scope {
+  query: string; dateStart?: number; dateEnd?: number;
+  /** Leave out one turn's events (top of mind's layer 3 searches for turns other than the one that missed). */
+  excludeTurn?: { sessionDbId: number; promptNumber: number };
+}
 interface Page {
   events: ArchiveEvent[];
   nextCursor: number | null;
@@ -200,22 +204,33 @@ function scope(options: Scope) {
   return filter;
 }
 
-export function readArchivedTurn(db: Database, input: Scope & Turn & { cursor?: number }): Page {
-  const none: Page = { events: [], nextCursor: null, partial: true, sourceObservationIds: [], metaObservations: [] };
+/** One page of a turn's events, without the observations and notes readArchivedTurn adds. */
+export function readArchivedTurnEvents(db: Database, input: Scope & Turn & { cursor?: number }):
+  Pick<Page, 'events' | 'nextCursor' | 'partial'> {
+  const none = { events: [], nextCursor: null, partial: true };
   if (!input.projects.length || !hasTranscriptArchive(db)) return none;
   const where = scope(input);
   const limit = Math.min(64, Math.max(1, Math.floor(input.limit ?? 16)));
+  const rows = db.prepare(`SELECT ${COLUMNS} FROM ${FROM}
+    WHERE e.session_db_id=? AND e.prompt_number=? AND e.sequence>? AND ${where.sql}
+    ORDER BY e.sequence LIMIT ?`)
+    .all(input.sessionDbId, input.promptNumber, input.cursor ?? 0, ...where.params, limit + 1) as Row[];
+  if (!rows.length) return none;
+  const more = rows.length > limit;
+  const events = rows.slice(0, limit).map(unpack);
+  return {
+    events, nextCursor: more ? events[events.length - 1].sequence : null,
+    partial: rows.some(row => !!row.partial),
+  };
+}
+
+export function readArchivedTurn(db: Database, input: Scope & Turn & { cursor?: number }): Page {
   const { sessionDbId, promptNumber } = input;
   return db.transaction(() => {
-    const rows = db.prepare(`SELECT ${COLUMNS} FROM ${FROM}
-      WHERE e.session_db_id=? AND e.prompt_number=? AND e.sequence>? AND ${where.sql}
-      ORDER BY e.sequence LIMIT ?`).all(sessionDbId, promptNumber, input.cursor ?? 0, ...where.params, limit + 1) as Row[];
-    if (!rows.length) return none;
-    const more = rows.length > limit;
-    const events = rows.slice(0, limit).map(unpack);
+    const page = readArchivedTurnEvents(db, input);
+    if (!page.events.length) return { ...page, sourceObservationIds: [], metaObservations: [] };
     return {
-      events, nextCursor: more ? events[events.length - 1].sequence : null,
-      partial: rows.some(row => !!row.partial),
+      ...page,
       sourceObservationIds: listSourceObservationIds(db, sessionDbId, promptNumber),
       metaObservations: metaForTurn(db, sessionDbId, promptNumber),
     };
@@ -252,7 +267,8 @@ export function readArchiveSeries(db: Database, input: { projects: string[]; cur
   })();
 }
 
-const FILLER = new Set('the what when where which who why how did does can could have has had was were are would should about with that this from and for our you they'.split(' '));
+/** Words a search drops: question words and glue. Top of mind's job key drops the same ones (top-of-mind/layer3-store.ts). */
+export const FILLER: ReadonlySet<string> = new Set('the what when where which who why how did does can could have has had was were are would should about with that this from and for our you they'.split(' '));
 
 function firstMatchOffset(db: Database, text: string, match: string): number {
   // highlight() can truncate at a NUL in tool output. Substitute an equally wide
@@ -272,7 +288,7 @@ export function searchArchivedEvents(db: Database, options: Search): ArchiveHit[
   if (!options.projects.length || !hasTranscriptArchive(db)) return [];
   const query = options.query.slice(0,2048).toLowerCase();
   const wordsOf = (pattern: RegExp) => [...new Set(query.match(pattern) ?? [])]
-    .filter(w => w.replace(/\p{M}/gu, '').length > 1 && !FILLER.has(w)).slice(0,24);
+    .filter(w => (w.replace(/\p{M}/gu, '').length > 1 || /\p{Script=Han}/u.test(w)) && !FILLER.has(w)).slice(0,24);
   // Runs of letters are the tokens in saved notes and in what earlier releases indexed.
   // Whole words keep their combining marks: some have no two letters without one between.
   const runs = wordsOf(/[\p{L}\p{N}]+/gu);
@@ -284,6 +300,10 @@ export function searchArchivedEvents(db: Database, options: Search): ArchiveHit[
   const args: Array<string|number> = [...where.params];
   for (const [op, time] of [['>=', options.dateStart], ['<=', options.dateEnd]] as const) {
     if (time !== undefined) { where.sql += ' AND e.created_at_epoch'+op+'?'; args.push(time); }
+  }
+  if (options.excludeTurn) {
+    where.sql += ' AND NOT (e.session_db_id=? AND e.prompt_number=?)';
+    args.push(options.excludeTurn.sessionDbId, options.excludeTurn.promptNumber);
   }
   return db.transaction(() => {
     const rows = db.prepare(`SELECT ${COLUMNS} FROM transcript_event_fts
@@ -319,7 +339,11 @@ export function searchArchivedEvents(db: Database, options: Search): ArchiveHit[
       for (const note of searchMetaObservations(db, {...options, match, limit:2})) {
         const row = db.prepare(`SELECT ${COLUMNS} FROM ${FROM} WHERE e.id=? AND ${where.sql}`)
           .get(note.sourceEventIds[0], ...args) as Row|null;
-        if (row && (hits.size < limit || hits.has(row.id))) include(row, note);
+        if (!row) continue;
+        // Notes arrive in rank order. A direct event hit can take the first one that cites it.
+        const hit = hits.get(row.id);
+        if (hit) hit.metaObservation ??= note;
+        else if (hits.size < limit) include(row, note);
       }
       return Array.from(hits.values());
     } finally {

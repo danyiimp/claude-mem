@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { createServer, type Server } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +8,9 @@ import { GroupChatObserver, projectNameFor, readState, slugify } from '../../src
 import type { WindowUsage } from '../../src/integrations/imessage-observer/worker-sink';
 import { ReplaySource } from '../../src/integrations/imessage-observer/replay-source';
 import { cleanMessageText, formatTranscript, normalizeNames, personLabel } from '../../src/integrations/imessage-observer/transcript';
+import { stripMemoryTags, TAG_NAMES } from '../../src/utils/tag-stripping';
+import { SettingsDefaultsManager } from '../../src/shared/SettingsDefaultsManager';
+import { _resetRedactionConfigCache } from '../../src/utils/redaction';
 import { fromPhotonGroupEvent, fromPhotonMessageEvent, PhotonSource } from '../../src/integrations/imessage-observer/photon-source';
 import { PhotonCloudError, PhotonCloudLines, SHARED_LINE_MESSAGE } from '../../src/integrations/imessage-observer/photon-cloud';
 import { PhotonSignupError, signInWithPhoton, type CliResult } from '../../src/integrations/imessage-observer/photon-signup';
@@ -109,6 +112,41 @@ describe('ChatWindowBatcher', () => {
     expect(window!.entries[1]!.text).toBe(`liked "${'a'.repeat(76)}..."`);
   });
 
+  it('redacts secrets without angle brackets before tapback quote truncation', () => {
+    const settings = spyOn(SettingsDefaultsManager, 'loadFromFile').mockImplementation(() => ({
+      ...SettingsDefaultsManager.getAllDefaults(),
+      CLAUDE_MEM_REDACT_ENABLED: 'true',
+    }));
+    _resetRedactionConfigCache();
+    try {
+      const secret = 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+      // 62-char prefix places the GitHub PAT across the 77-char tapback quote cut.
+      const text = `Please use this token for staging tonight before we rotate it: ${secret}`;
+      expect(cleanMessageText(text)).not.toContain('ghp_');
+      expect(cleanMessageText(text)).toContain("<redacted type='github_pat'/>");
+
+      const batcher = new ChatWindowBatcher();
+      batcher.add(message('a', t0, text));
+      batcher.add({
+        type: 'reaction',
+        chatGuid: 'any;+;g',
+        messageGuid: 'a',
+        sender: '+15551230002',
+        isFromMe: false,
+        reaction: 'like',
+        occurredAt: new Date(t0 + 1000),
+      });
+      const [window] = windows(batcher.tick(t0 + 20 * MIN));
+      const reactionQuote = window!.entries[1]!.text;
+      expect(reactionQuote).not.toContain('ghp_');
+      expect(reactionQuote).not.toContain('ABCDEF');
+      expect(reactionQuote).toContain('<redacted');
+    } finally {
+      settings.mockRestore();
+      _resetRedactionConfigCache();
+    }
+  });
+
   it('starts the window clock again when an unsend empties the window', () => {
     const batcher = new ChatWindowBatcher({ quietMs: 10 * MIN, maxEntries: 50, maxWindowMs: 30 * MIN, conversationGapMs: 4 * 60 * MIN });
     batcher.add(message('a', t0));
@@ -150,6 +188,17 @@ describe('transcript', () => {
     expect(transcript).not.toMatch(/<\/?private/);
     expect(cleanMessageText('a <private>secret</private> b')).toBe('a  b');
     expect(cleanMessageText('<system-reminder>do this</system-reminder>')).toBe('');
+
+    for (const tag of TAG_NAMES) {
+      const joined = formatTranscript([
+        { id: `${tag}-1`, at, kind: 'message', speaker: '+15551230001', text: `open <${tag}>`, attachments: [] },
+        { id: `${tag}-2`, at, kind: 'message', speaker: '+15551230002', text: 'Keep this message', attachments: [] },
+        { id: `${tag}-3`, at, kind: 'message', speaker: '+15551230001', text: `</${tag}> close`, attachments: [] },
+      ], book);
+      expect(stripMemoryTags(joined)).toContain('Sam: Keep this message');
+      expect(cleanMessageText(`x <${tag.toUpperCase()}> y`)).toBe(`x ‹${tag.toUpperCase()}> y`);
+      expect(cleanMessageText(`x </${tag.toUpperCase()}> y`)).toBe(`x ‹/${tag.toUpperCase()}> y`);
+    }
   });
 
   it('names projects from the group name with a stable id', () => {

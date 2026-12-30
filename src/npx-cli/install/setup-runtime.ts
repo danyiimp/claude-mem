@@ -4,13 +4,16 @@ import { commandInvocation, type CommandInvocation } from '../../shared/spawn.js
 import { createHash } from 'crypto';
 import { createRequire } from 'module';
 import { dirname, join } from 'path';
+import type { Dispatcher } from 'undici';
 import { gunzipSync, inflateRawSync } from 'zlib';
 import { classifyError, ErrorSeverity } from './error-taxonomy.js';
 import { installerError, type InstallSummary } from './error-reporter.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { bunCommonPaths, findBunExecutablePath, getToolPath, spawnVersionProbe } from './tool-path.js';
 import { IS_WINDOWS } from '../utils/paths.js';
-import { readJsonFileWithBom } from '../../shared/atomic-json.js';
+import { readJsonFileWithBom, renameWithWindowsRetry, WINDOWS_RENAME_RETRY_CODES } from '../../shared/atomic-json.js';
+import { findMissingPluginDependencies } from '../../shared/plugin-dependency-closure.js';
+import { startAwakeTimeDeadline } from '../../shared/awake-deadline.js';
 import { settingsTarget } from '../../shared/settings-document.js';
 import { getUvxBinDirs } from '../../shared/uvx-bin-dirs.js';
 import { MINIMUM_BUN_VERSION_FOR_BUN_BE_BUN, bunVersionHonoursBunBeBun } from '../../launcher/bun-be-bun-support.js';
@@ -279,16 +282,41 @@ function runtimeStage<T>(stage: RuntimeFailureStage, action: () => T): T {
   }
 }
 
-/** One retry on transient server/network failures, within one shared deadline.
- * Never retry or bypass integrity verification, permanent HTTP or TLS errors. */
+// Bun already handles the proxy environment. npx runs on Node, where fetch
+// otherwise tries a direct connection even when npm used a corporate proxy.
 export async function downloadRuntimeAsset(url: string, timeoutMs: number): Promise<Buffer> {
   const deadline = timeoutMs === 0 ? undefined : Date.now() + timeoutMs;
+  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY } = process.env;
+  if (process.versions.bun || !(https_proxy || HTTPS_PROXY || http_proxy || HTTP_PROXY)) {
+    return fetchRuntimeAsset(url, deadline);
+  }
+
+  const { EnvHttpProxyAgent } = await import('undici');
+  let dispatcher: Dispatcher;
+  try {
+    dispatcher = new EnvHttpProxyAgent();
+  } catch {
+    // An invalid proxy URL may contain credentials. Never echo it or fall back to direct access.
+    throw new Error('Invalid HTTP_PROXY or HTTPS_PROXY configuration for runtime downloads');
+  }
+  try {
+    return await fetchRuntimeAsset(url, deadline, dispatcher);
+  } finally {
+    await dispatcher.destroy();
+  }
+}
+
+/** One retry on transient server/network failures, within one shared deadline.
+ * Never retry or bypass integrity verification, permanent HTTP or TLS errors. */
+async function fetchRuntimeAsset(url: string, deadline: number | undefined, dispatcher?: Dispatcher): Promise<Buffer> {
   for (let attempt = 0; ; attempt++) {
     const remaining = deadline === undefined ? 0 : deadline - Date.now();
     if (deadline !== undefined && remaining <= 0) throw new Error('Runtime asset download timed out');
     const signal = deadline === undefined ? undefined : AbortSignal.timeout(remaining);
     try {
-      const response = await fetch(url, { signal, redirect: 'follow' });
+      const options: RequestInit & { dispatcher?: Dispatcher } = { signal, redirect: 'follow' };
+      if (dispatcher) options.dispatcher = dispatcher;
+      const response = await fetch(url, options);
       if (!response.ok) {
         const transient = [500, 502, 503, 504].includes(response.status);
         await response.body?.cancel().catch(() => {});
@@ -461,12 +489,22 @@ export async function installRuntimeRelease(
       // Install the primary executable last, after its optional companion.
       for (const binary of [...binaries].reverse()) {
         if (extracted.has(binary)) {
-          runtimeStage('runtime_filesystem', () => renameSync(join(stagingDir, binary), binary === binaries[0] ? executablePath : join(binDir, binary)));
+          const target = binary === binaries[0] ? executablePath : join(binDir, binary);
+          runtimeStage('runtime_filesystem', () =>
+            renameWithWindowsRetry(join(stagingDir, binary), target, renameSync, platform === 'win32'));
         }
       }
       return;
     } finally {
-      rmSync(stagingDir, { recursive: true, force: true });
+      // A Windows handle can outlive the probe. A locked temporary directory
+      // must neither undo a successful install nor mask the original failure.
+      try {
+        rmSync(stagingDir, { recursive: true, force: true, maxRetries: platform === 'win32' ? 3 : 0 });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? '';
+        if (platform !== 'win32' || !(WINDOWS_RENAME_RETRY_CODES.has(code) || code === 'ENOTEMPTY')) throw error;
+        console.warn(`claude-mem: temporary ${tool} directory still busy after cleanup retries (${code})`);
+      }
     }
   }
   throw new RuntimeProvisionError('runtime_unrunnable', new Error(
@@ -538,9 +576,17 @@ async function installUv(): Promise<void> {
  */
 const ZOD_REQUIRED_SUBPATHS = ['zod/v3', 'zod/v4', 'zod/v4-mini'] as const;
 
-export function verifyCriticalModules(targetDir: string): void {
+export function verifyCriticalModules(targetDir: string, options: { staged?: boolean; assertStage?: () => void } = {}): void {
+  // A dependency process ran asynchronously. Verify that we still own
+  // its working directory before even reading the package manifest.
+  options.assertStage?.();
   const pkg = JSON.parse(readFileSync(join(targetDir, 'package.json'), 'utf-8'));
   const dependencies = Object.keys(pkg.dependencies || {});
+  // Never load a native module from a parent folder during preparation.
+  if (options.staged) {
+    const missing = findMissingPluginDependencies(targetDir);
+    if (missing.length) throw new Error('Prepared plugin is missing dependencies: ' + missing.join(', '));
+  }
 
   const nodeModulesPath = join(targetDir, 'node_modules');
   // A require anchored inside the install tree so require.resolve honors the
@@ -592,8 +638,18 @@ export function verifyCriticalModules(targetDir: string): void {
   // optional package. A missing native decoder must fail install/repair here,
   // rather than silently disabling image capture in an otherwise healthy worker.
   if (dependencies.includes('sharp')) {
+    options.assertStage?.();
     try {
-      requireFromTarget('sharp');
+      if (options.staged) {
+        // A native module loaded into this installer can keep a DLL open
+        // on Windows. Let the verifier exit before moving the staged cache.
+        const probe = spawnSync(process.execPath, ['-e', 'require(process.argv[1])', requireFromTarget.resolve('sharp')], {
+          cwd: targetDir, stdio: 'ignore', windowsHide: true, timeout: 30_000, killSignal: 'SIGKILL',
+        });
+        if (probe.status !== 0) unresolvable.push('sharp (native decoder)');
+      } else {
+        requireFromTarget('sharp');
+      }
     } catch {
       unresolvable.push('sharp (native decoder)');
     }
@@ -825,7 +881,7 @@ function runBunShimInstall(invocation: CommandInvocation, cwd: string): Promise<
 export async function installPluginDependencies(
   targetDir: string,
   bunPath: string,
-  options: { optional?: boolean } = {},
+  options: { optional?: boolean; staged?: boolean; assertStage?: () => void } = {},
 ): Promise<void> {
   if (!existsSync(join(targetDir, 'package.json'))) {
     throw new Error(`installPluginDependencies: no package.json at ${targetDir}`);
@@ -842,15 +898,24 @@ export async function installPluginDependencies(
   const invocation = commandInvocation(bunPath, ['install', '--frozen-lockfile', '--ignore-scripts', ...(options.optional ? [] : ['--filter', 'claude-mem-plugin'])]);
   const runBunInstall = (): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      execFile(invocation.command, invocation.args, {
+      let stopDeadline = (): void => {};
+      const child = execFile(invocation.command, invocation.args, {
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
         cwd: targetDir,
-        timeout: INSTALL_TIMEOUT_MS,
         maxBuffer: BUN_INSTALL_MAX_BUFFER,
         ...(IS_WINDOWS ? { windowsHide: true } : {}),
-      }, (error, stdout, stderr) =>
+      }, (error, stdout, stderr) => {
+        stopDeadline();
         // execFile errors don't carry stdio; attach so describeExecError can report it.
-        error ? reject(Object.assign(error, { stdout, stderr })) : resolve());
+        if (error) reject(Object.assign(error, { stdout, stderr }));
+        else resolve();
+      });
+      // Not execFile's own timeout, which would count a Mac's sleep.
+      if (INSTALL_TIMEOUT_MS > 0) stopDeadline = startAwakeTimeDeadline({ deadlineMs: INSTALL_TIMEOUT_MS }, () => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.kill();
+      });
     });
 
   try {
@@ -860,7 +925,7 @@ export async function installPluginDependencies(
     throw new Error(`bun install failed in ${targetDir}\n${describeExecError(err)}`);
   }
 
-  verifyCriticalModules(targetDir);
+  verifyCriticalModules(targetDir, options);
 }
 
 export function hasServerEmbedder(pluginRoot: string): boolean {

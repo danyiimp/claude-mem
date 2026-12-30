@@ -53,6 +53,8 @@ const SESSIONS_FIND = '.mem-sessions .mem-search input';
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import { SessionList } from './src/ui/viewer/components/SessionList';
+    import { setLocale } from './src/ui/i18n';
+    window.__setLocale = setLocale;
     window.confirm = () => { throw new Error('The viewer must not use the browser confirm box'); };
     window.loads = 0;
     const now = Date.now();
@@ -105,6 +107,18 @@ const SESSIONS_FIND = '.mem-sessions .mem-search input';
       neverNoSummary: true, mark: true, tool: 'claude', chip: '00000000', chipTitle: '0000000000-aaaa-bbbb', count: '1 memory',
       chevron: true, loaded: '120 sessions loaded', olderButton: 'Load older sessions', nested: 0, menuBeside: true,
     });
+
+    // Paste the name shown for a session with no title or prompt. Changing languages changes that name.
+    await evaluate(`window.__setLocale('ja')`);
+    await settle();
+    const recordName = `document.querySelector('.mem-session-name[data-source="record"]')?.textContent`;
+    const japanese = await evaluate(recordName);
+    await evaluate(typeInto(SESSIONS_FIND, japanese));
+    await settle();
+    expect(await evaluate(recordName)).toBe(japanese);
+    await evaluate(`window.__setLocale('en')`);
+    await settle();
+    expect(await evaluate(`document.querySelectorAll('.mem-session-name').length`)).toBe(0);
 
     // "Find a session" searches every loaded row, including rows the window has not drawn, and says so.
     await evaluate(typeInto(SESSIONS_FIND, 'zebra telescope'));
@@ -223,6 +237,47 @@ const SESSIONS_FIND = '.mem-sessions .mem-search input';
       rows: ['Quokka migration traced'],
       note: '1 of the 120 loaded memories match. Older memories are not searched until they load.',
     });
+  });
+}, 60_000);
+
+(chromeExecutablePath ? it : it.skip)('a session spanning the repeated hour shows both local times and their offsets', async () => {
+  const bundle = compileBrowserFixture(`
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { SessionDetailPage } from './src/ui/viewer/components/SessionDetailPage';
+    const root = createRoot(document.getElementById('root'));
+    const base = { project: 'acme/repo', platform_source: 'claude', content_session_id: 'session-1' };
+    window.showSession = (start, end) => root.render(
+      <SessionDetailPage session={{ platformSource: 'claude', contentSessionId: base.content_session_id }}
+        catalogEntry={{ ...base, started_at_epoch: start, item_count: 1 }}
+        items={[{ ...base, itemType: 'summary', id: 1, session_id: base.content_session_id, request: 'A summary', created_at_epoch: end }]}
+        isLoading={false} hasMore={false} onLoadMore={() => {}} onDeleted={() => {}} onBack={() => {}} />);
+  `);
+  await withFixture(bundle, async page => {
+    await page.send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+    await until(page, '!!window.showSession', 'the session fixture');
+    const read = async (start: number, end: number) => {
+      await page.evaluate(`window.showSession(${start}, ${end})`);
+      await page.settle();
+      return page.evaluate(`(() => {
+        const when = document.querySelector('.mem-session-when');
+        return { shown: when.textContent, full: when.title, label: when.getAttribute('aria-label') };
+      })()`);
+    };
+    const first = Date.UTC(2026, 10, 1, 5, 15);
+    const second = Date.UTC(2026, 10, 1, 6, 15);
+    const span = await read(first, second);
+    expect(span.shown.replace(/\s/g, ' ')).toBe('Nov 1, 1:15 am GMT-4 to 1:15 am GMT-5');
+    expect(span.full).toMatch(/GMT-4.*GMT-5/);
+    expect(span.label).toBe(span.full);
+    expect((await read(first + 30 * 60_000, second)).shown.replace(/\s/g, ' ')).toBe('Nov 1, 1:45 am GMT-4 to 1:15 am GMT-5');
+    expect((await read(first, first + 10_000)).shown.replace(/\s/g, ' ')).toBe('Nov 1, 1:15 am');
+
+    // Lord Howe turns the clock back by half an hour. A legacy session can start in seconds and end in milliseconds.
+    await page.send('Emulation.setTimezoneOverride', { timezoneId: 'Australia/Lord_Howe' });
+    const halfHour = await read(Date.UTC(2026, 3, 4, 14, 45) / 1000, Date.UTC(2026, 3, 4, 15, 15));
+    expect(halfHour.shown.replace(/\s/g, ' ')).toBe('Apr 5, 1:45 am GMT+11 to 1:45 am GMT+10:30');
+    expect(halfHour.label).toMatch(/GMT\+11.*GMT\+10:30/);
   });
 }, 60_000);
 

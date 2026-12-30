@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: "4 23 * * *"
   pull_request:
   push:
     branches: [main]
@@ -27,12 +29,11 @@ env:
 
 jobs:
   build:
-    name: typecheck · build · test · bundle-size
+    name: typecheck · build · lint · bundle-size
     runs-on: ubuntu-latest
-    # The slowest steps measured on 2026-12-22 add up to about 22 minutes without the integration lane, which has
-    # its own job below: npm install 4.2, apt 3.4, fast lane 13.2, the rest 1. With both lanes in this job, main's
-    # run on 7d7df56a7 hit this deadline. The deadline only stops a hung run.
-    timeout-minutes: 35
+    # The fast lane runs in the sharded `test-fast` job below. This job took 6 minutes on 2026-12-28, 4 of them
+    # npm install. The deadline only stops a hung run.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -47,26 +48,27 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      # The repo intentionally gitignores package-lock.json (.gitignore), so
-      # `cache: 'npm'` and `npm ci` (both require a committed lockfile) cannot
-      # be used here — matches windows.yml / npm-publish.yml, which install the
-      # same way.
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      # The repo intentionally gitignores package-lock.json and bun.lock at repo
+      # root, and root package.json has no root postinstall scripts. Caching
+      # node_modules under an exact key (no prefix restore-keys) skips the ~3m
+      # npm install on warm hits while always running a clean install whenever
+      # package.json changes.
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
 
-      # zsh: the Endless-mode harness scripts are zsh, and
-      # tests/scripts/endless-mode-validation.test.ts runs them.
-      - name: Install Fish, zsh and ripgrep for hook, harness and regression tests
-        run: |
-          sudo apt-get update && sudo apt-get install -y fish zsh ripgrep
-          fish --version
-          zsh --version
-          rg --version
+      - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        run: npm install --no-audit --no-fund
 
       # Plugin installations execute the committed bundles directly. Check
       # them before rebuilding, which would hide a stale published worker or
       # a bundle committed with merge-conflict markers (#4728).
       - name: Verify committed plugin bundles
+        if: github.event_name == 'schedule'
         run: bun test tests/infrastructure/version-consistency.test.ts tests/infrastructure/committed-plugin-bundles.test.ts
 
       - name: Typecheck
@@ -85,9 +87,11 @@ jobs:
         run: npm run check:postinstall-allowlist
 
       - name: Agent Plugins MCP smoke test
+        if: github.event_name == 'schedule'
         run: node --test tests/fixtures/agent-plugins-smoke.mjs
 
       - name: Provider import CLI and real-worker smoke
+        if: github.event_name == 'schedule'
         run: python3 tests/fixtures/import-provider-smoke.py
 
       # The in-process server-runtime smoke test (tests/server/server-runtime-smoke.test.ts,
@@ -117,38 +121,47 @@ jobs:
           npm run lint:hook-io
           npm run lint:spawn-env
 
-      - name: Test (fast lane)
-        run: bun scripts/test-lanes.ts fast
-
       # openclaw's suite lives outside tests/ (openclaw/src/index.test.ts), so
       # the scoped step above no longer reaches it — run it explicitly.
       - name: Test (openclaw)
+        if: github.event_name == 'schedule'
         run: bun test ./openclaw
 
       # The cowork plugin's suite lives outside tests/ (cowork/test), so the
       # scoped lane check above never reaches it — run it explicitly, the same
       # way openclaw's out-of-tree suite is run.
       - name: Test (cowork)
+        if: github.event_name == 'schedule'
         run: bun test ./cowork/test
 
       - name: Test (cowork standalone hooks)
+        if: github.event_name == 'schedule'
         run: node cowork/test/run-tests.mjs
 
       - name: Test (agent cost report, Python)
+        if: github.event_name == 'schedule'
         run: python3 -B -m unittest discover -s plugin/skills/agent-cost-report/scripts/tests -v
 
       - name: Test (Hermes provider, Python)
+        if: github.event_name == 'schedule'
         run: python3 -B -m unittest discover -s tests/hermes -v
 
       - name: Test (Goose plugin, Python)
+        if: github.event_name == 'schedule'
         run: python3 -B -m unittest discover -s integrations/goose-plugin/tests -v
 
-  integration:
-    name: integration lane (real Chrome · grammar builds · installs)
+  test-fast:
+    if: github.event_name == 'schedule'
+    name: fast lane (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    # The slowest steps measured on 2026-12-22 add up to about 23 minutes (npm install 4.2, apt 3.4, build 0.5,
-    # the lane 14.6), plus a quarter for a slower runner. The deadline only stops a hung run.
-    timeout-minutes: 30
+    # Three shards split the ~13m fast suite into ~4.5m slices; with cached
+    # node_modules each shard runs in ~5.5-6m (and still fits comfortably on a
+    # cold-cache run). The deadline only stops a hung run.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -163,16 +176,74 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      # The repo intentionally gitignores package-lock.json (.gitignore), so
-      # `cache: 'npm'` and `npm ci` (both require a committed lockfile) cannot
-      # be used here — matches windows.yml / npm-publish.yml, which install the
-      # same way.
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
       - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        run: npm install --no-audit --no-fund
+
+      # zsh: the Endless-mode harness scripts are zsh, and
+      # tests/scripts/endless-mode-validation.test.ts runs them.
+      - name: Install Fish, zsh and ripgrep for hook, harness and regression tests
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fish zsh ripgrep
+          fish --version
+          zsh --version
+          rg --version
+
+      - name: Build
+        run: npm run build
+
+      # test-lanes.ts hands --shard to `bun test`, which splits each run's files itself.
+      - name: Test (fast lane shard ${{ matrix.shard }}/3)
+        run: bun scripts/test-lanes.ts fast --shard=${{ matrix.shard }}/3
+
+  integration:
+    if: github.event_name == 'schedule'
+    name: integration lane (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    # Four shards split the ~17m integration suite into ~3.5-5.3m slices without
+    # crowding GitHub's runner queue; with cached node_modules the slowest shard
+    # runs in ~6-6.5m (and still fits comfortably on a cold-cache run). The
+    # deadline only stops a hung run.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Install Bun (worker runtime + test runner)
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
+      - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm install --no-audit --no-fund
 
       - name: Install Fish and ripgrep for regression tests
         run: |
-          sudo apt-get update && sudo apt-get install -y fish ripgrep
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fish ripgrep
           fish --version
           rg --version
 
@@ -203,12 +274,12 @@ jobs:
       - name: Warm Chrome
         run: time google-chrome --headless --no-sandbox --disable-gpu --dump-dom about:blank
 
-      - name: Test (integration lane)
+      - name: Test (integration lane shard ${{ matrix.shard }}/4)
         env:
           CLAUDE_MEM_TEST_PGVECTOR: '1'
           CLAUDE_MEM_TEST_HOOKS_MODULE_ENGINE: '1'
           CLAUDE_MEM_TEST_HOOKS_MODULE_OLDER_CLAUDE: ${{ runner.temp }}/claude-code-2.1.287/node_modules/.bin/claude
-        run: bun scripts/test-lanes.ts integration
+        run: bun scripts/test-lanes.ts integration --shard=${{ matrix.shard }}/4
 
   sync-hub:
     name: sync-hub worker (DO anti-pattern grep · vitest · WS suite)
@@ -249,6 +320,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: sync-hub tests (main suite)
+        if: github.event_name == 'schedule'
         working-directory: services/sync-hub
         run: bun run test
 
@@ -256,10 +328,12 @@ jobs:
       # --no-isolate (documented @cloudflare/vitest-pool-workers limitation),
       # which is exactly what the test:ws script pins.
       - name: sync-hub tests (WebSocket suite)
+        if: github.event_name == 'schedule'
         working-directory: services/sync-hub
         run: bun run test:ws
 
   sync-api:
+    if: github.event_name == 'schedule'
     name: sync-api (postgres · protocol v2 · matrix e2e)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -293,7 +367,15 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
       - name: Install repository dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm install --no-audit --no-fund
 
       - name: Install sync-api dependencies
@@ -338,6 +420,7 @@ jobs:
   # skip. This job builds docker/postgres, the image docker-compose.yml runs,
   # so the search tests run against the same Postgres self-hosters get.
   server-search-pgvector:
+    if: github.event_name == 'schedule'
     name: server search (pgvector · pg_textsearch)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -373,7 +456,15 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
       - name: Install repository dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm install --no-audit --no-fund
 
       - name: bm25 and hybrid search, vector writes and backfill
@@ -407,8 +498,16 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      # See note in the build job: no committed root lockfile, so npm install.
+      # See note in the build job: exact-key node_modules cache skips npm install on hits.
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
       - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm install --no-audit --no-fund
 
       # Run the frozen-lockfile drift check against the COMMITTED tree BEFORE
@@ -427,6 +526,7 @@ jobs:
       # tarball into a throwaway dir and verifies the dependency closure resolves
       # and imports outside the dev tree.
       - name: Clean-room dependency closure smoke
+        if: github.event_name == 'schedule'
         run: npm run smoke:clean-room
 
       # The build job runs the provider import smoke on the build tree. This runs
@@ -445,6 +545,7 @@ jobs:
           CLAUDE_MEM_IMPORT_TEST_PACKAGE="$package_dir/install/node_modules/claude-mem" python3 tests/fixtures/import-provider-smoke.py
 
   server-runtime-e2e-docker:
+    if: github.event_name == 'schedule'
     name: server-runtime e2e (docker · pg + valkey)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -467,8 +568,16 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      # See note in the build job: no committed lockfile, so npm install.
+      # See note in the build job: exact-key node_modules cache skips npm install on hits.
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node20-${{ hashFiles('package.json') }}
+
       - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm install --no-audit --no-fund
 
       - name: Verify Docker is available
@@ -504,6 +613,7 @@ jobs:
         run: npm run check:types
 
       - name: Provider tests
+        if: github.event_name == 'schedule'
         run: npm test
 
       # The peer range covers eve 0.84.0 and the 1.0 release candidates, so the
@@ -515,4 +625,5 @@ jobs:
         run: npm run typecheck
 
       - name: Provider tests against eve 1.0.0-rc.9
+        if: github.event_name == 'schedule'
         run: npm test

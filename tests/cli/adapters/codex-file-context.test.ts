@@ -69,9 +69,9 @@ describe('extractFilePaths', () => {
     expect(paths).toEqual(['README.md']);
   });
 
-  it('extracts plus-prefixed read operands', () => {
+  it.each(['cat', 'head -n 2', 'tail -n 2', 'nl', 'tac', 'bat'])('keeps plus-prefixed filenames for %s', (reader) => {
     writeFileSync(join(tmpDir, '+page.svelte'), 'synthetic page');
-    expect(extractFilePaths('Bash', { command: 'cat +page.svelte' }, tmpDir)).toEqual(['+page.svelte']);
+    expect(extractFilePaths('Bash', { command: `${reader} +page.svelte` }, tmpDir)).toEqual(['+page.svelte']);
   });
 
   it.each(['my notes.md', 'notes;draft.md'])('preserves the %s operand in a read-command argv', (name) => {
@@ -79,9 +79,11 @@ describe('extractFilePaths', () => {
     expect(extractFilePaths('Bash', { command: ['cat', name] }, tmpDir)).toEqual([name]);
   });
 
-  it('still excludes plus-prefixed positioning options for tail', () => {
-    writeFileSync(join(tmpDir, '+2'), 'not an operand');
-    expect(extractFilePaths('Bash', { command: 'tail +2 README.md' }, tmpDir)).toEqual(['README.md']);
+  it.each([
+    ['tail', '+2'], ['tail', '+2lf'], ['less', '+2'], ['more', '+2'], ['view', '+2'],
+  ])('excludes the positioning option in %s %s', (reader, position) => {
+    writeFileSync(join(tmpDir, position), 'not an operand');
+    expect(extractFilePaths('Bash', { command: `${reader} ${position} README.md` }, tmpDir)).toEqual(['README.md']);
   });
 
   it('honors the option terminator before a hyphen-prefixed filename', () => {
@@ -242,6 +244,7 @@ describe('Codex read-only file context', () => {
   it.each([
     "sed -n '1,20p' README.md", "sed -n -e '5,$p' -- README.md", "sed -n '/TODO/p' README.md",
     'rg -n --glob src.ts notes.txt README.md', 'rg -e src.ts -- README.md',
+    'rg --column notes.txt README.md', 'rg --no-column notes.txt README.md', 'rg --vimgrep -e src.ts -- README.md',
     'grep -in -A 2 notes.txt README.md', 'grep -nefoo README.md', 'grep --regexp=notes.txt README.md',
     'Get-Content README.md', 'get-content -Raw -LiteralPath README.md -Encoding utf8',
     'Get-Content -Path README.md -TotalCount 10', 'rg x README.md > notes.txt',
@@ -253,6 +256,7 @@ describe('Codex read-only file context', () => {
   it.each([
     'sed -i -n 1p README.md', 'sed -n "1w notes.txt" README.md', 'sed -n "p;w notes.txt" README.md',
     'sed -n -f src.ts README.md', 'rg README.md', 'rg --files README.md', 'rg --pre src.ts x README.md',
+    'grep --column x README.md', 'rg --column=src.ts x README.md', 'rg --vimgrep --unknown x README.md',
     'grep -e README.md > notes.txt', 'grep --unknown src.ts notes.txt README.md', 'Set-Content README.md src.ts',
     'sed -n 1p README.md\nrm notes.txt', 'Get-Content > README.md', 'Get-Content -OutFile README.md', 'echo hi >> README.md',
   ])('does not mistake patterns, options or writes for reads in %s', command => {

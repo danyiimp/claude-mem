@@ -95,9 +95,10 @@ function mixedIds(id: number) {
 
 async function checkDatePages(
   url: string, query: string, orderBy: string, sizes: number[], wholeLimit: number, expected: string[],
+  type?: SearchCategory,
 ) {
   const page = (offset: number, size: number) => fetchTextPage(url, {
-    query, orderBy, offset: String(offset), limit: String(size),
+    query, orderBy, ...(type && { type }), offset: String(offset), limit: String(size),
   });
   const pages: string[] = [];
   const walked: string[] = [];
@@ -679,7 +680,7 @@ describe('semantic memory pagination', () => {
     }
 
     for (const query of ['Unrelated', 'Authentication']) {
-      it(`walks mixed ${orderBy} text pages past 100 matches per kind (${query})`, async () => {
+      it(`walks mixed and single-kind ${orderBy} text pages past 100 matches per kind (${query})`, async () => {
         const { manager } = fixture({ count: 120 });
         const ranking = Array.from({ length: 120 }, (_, index) => orderBy === 'date_desc' ? 120 - index : index + 1);
         const vectors = fixedVectorSearch(DOC_KINDS.flatMap(kind => rankedHits(kind, ranking, index => index / 1000)));
@@ -694,6 +695,12 @@ describe('semantic memory pagination', () => {
             expect(text).toContain('Keyword matches');
             expect(text).toContain('narrower date range');
             expect(text).toContain('relevance');
+          }
+
+          const singleSizes = [...Array(ids.length / 20).fill(20), 0];
+          for (const [type, prefix] of [['observations', ''], ['sessions', 'S'], ['prompts', 'P']] as const) {
+            const single = await checkDatePages(url, query, orderBy, singleSizes, 120, ids.map(id => prefix + id), type);
+            for (const text of single) expect(text).toContain('100 matches per kind');
           }
         });
       });
@@ -773,8 +780,10 @@ describe('semantic memory pagination', () => {
       const params = { query: 'Authentication', orderBy: 'relevance' };
       const first = textRowIds(await fetchTextPage(url, { ...params, offset: '0' }));
       const second = textRowIds(await fetchTextPage(url, { ...params, offset: '20' }));
-      expect(first).toEqual('80 78 76 74 72 70 68 66 64 62 2 60 4 58 6 8 56 10 54 79'.split(' '));
-      expect(second).toEqual('12 52 14 50 16 48 18 46 20 44 22 42 24 40 26 38 28 36 77 75'.split(' '));
+      // Odd IDs read src/auth.ts; their file heading must not demote them behind even IDs.
+      const expected = fusedOrder('observations', ranking).map(String);
+      expect(first).toEqual(expected.slice(0, 20));
+      expect(second).toEqual(expected.slice(20, 40));
     });
   });
 

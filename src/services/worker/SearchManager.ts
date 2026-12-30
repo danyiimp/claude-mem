@@ -20,8 +20,9 @@ import { sanitizeToolErrorMetadataForExport } from '../../shared/tool-error-qual
 import type { MemorySearchMatch } from '../../ui/memory-search-contract.js';
 import { KEYWORD_FALLBACK_NOTICE, type MeaningSearchCoverage, type MeaningSearchStatus } from '../../ui/meaning-search-state.js';
 import { epochMs } from '../../shared/epoch-ms.js';
+import { isCalendarDatePrefix } from '../../shared/date-bounds.js';
 import { retainTextHeadTail } from '../../shared/text-truncation.js';
-import { formatTime, formatDateTime, formatSystemLocaleDateTime, extractFirstFile, groupByDate, estimateTokens, parseJsonArray } from '../../shared/timeline-formatting.js';
+import { createTimelineDateFormatters, formatTime, formatDateTime, formatSystemLocaleDateTime, extractFirstFile, groupByDate, estimateTokens, parseJsonArray } from '../../shared/timeline-formatting.js';
 import { ModeManager } from '../domain/ModeManager.js';
 
 import {
@@ -46,6 +47,19 @@ import { paths } from '../../shared/paths.js';
  * (`progressive-search.ts`); the direct route keeps a wider but finite window.
  */
 const TIMELINE_MAX_DEPTH = 50;
+
+// A heading can recur in ranked results. Merging nonadjacent rows under its
+// first occurrence would move a lower-ranked match ahead of a better one.
+function groupAdjacent<T>(rows: T[], keyOf: (row: T) => string): [string, T[]][] {
+  const groups: [string, T[]][] = [];
+  for (const row of rows) {
+    const key = keyOf(row);
+    const last = groups.at(-1);
+    if (last && last[0] === key) last[1].push(row);
+    else groups.push([key, [row]]);
+  }
+  return groups;
+}
 
 /** The saved fields in full: no other tool opens a summary, so text cut here could not be read. */
 function summaryAnchorDetails(summary: SessionSummarySearchResult): string[] {
@@ -214,7 +228,7 @@ export class SearchManager {
           }
 
           const sess = item.data as SessionSummarySearchResult;
-          const title = sess.request || 'Session summary';
+          const title = singleLineTitle(sess.request || 'Session summary');
           const marker = isAnchor ? ' <- **ANCHOR**' : '';
 
           lines.push(`**🎯 #S${sess.id}** ${title}${branchTag(sess.branch)} (${formatDateTime(item.epoch)})${marker}`);
@@ -229,7 +243,8 @@ export class SearchManager {
           }
 
           const prompt = item.data as UserPromptSearchResult;
-          const truncated = prompt.prompt_text.length > 100 ? retainTextHeadTail(prompt.prompt_text, 100, 0).head + '...' : prompt.prompt_text;
+          const text = singleLineTitle(prompt.prompt_text);
+          const truncated = text.length > 100 ? retainTextHeadTail(text, 100, 0).head + '...' : text;
 
           lines.push(`**💬 User Prompt #${prompt.prompt_number}** (${formatDateTime(item.epoch)})`);
           lines.push(`> ${truncated}`);
@@ -355,7 +370,7 @@ export class SearchManager {
    * Which commits a search from this head leaves out, or null to show
    * everything (no head, the setting off, or git can't tell).
    */
-  private async branchScopeFor(head: BranchHead | undefined): Promise<BranchScope | null> {
+  async branchScopeFor(head: BranchHead | undefined): Promise<BranchScope | null> {
     if (!head) return null;
     const setting = SettingsDefaultsManager.loadFromFile(paths.settings()).CLAUDE_MEM_BRANCH_SCOPED_MEMORY;
     const scope = await resolveBranchScope(null, { setting, head });
@@ -600,10 +615,11 @@ export class SearchManager {
       options.limit = pageOffset + pageLimit;
     }
     const dateOrdered = options.orderBy === 'date_desc' || options.orderBy === 'date_asc';
-    const mixedTextIndex = format !== 'json' && format !== 'export' && !exactId
+    const textIndex = format !== 'json' && format !== 'export' && !exactId;
+    // Even for one kind, growing the pool can move new matches ahead of a page already shown.
+    const fixedDateWindow = textIndex && dateOrdered && textSearch;
+    const pagesMergedIndex = textIndex && pageOffset > 0
       && [searchObservations, searchSessions, searchPrompts].filter(Boolean).length > 1;
-    const fixedDateWindow = mixedTextIndex && dateOrdered && textSearch;
-    const pagesMergedIndex = mixedTextIndex && pageOffset > 0;
     const sqliteOptions = pagesMergedIndex ? { ...options, offset: 0, limit: pageOffset + pageLimit } : options;
 
     if (!textSearch) {
@@ -754,7 +770,7 @@ export class SearchManager {
         }), observations);
       }
       if (searchSessions) {
-        sessions = pageWithExact(this.sessionSearch.searchSessions(undefined, exactOptions), sessions);
+        sessions = pageWithExact(this.sessionSearch.searchSessions(undefined, { ...exactOptions, files }), sessions);
       }
       if (searchPrompts) {
         prompts = pageWithExact(this.sessionSearch.searchUserPrompts(undefined, exactOptions), prompts);
@@ -891,13 +907,10 @@ export class SearchManager {
     }
 
     const cwd = process.cwd();
-    const resultsByDate = groupByDate(
-      limitedResults,
-      item => item.created_at,
-      // Date orders render their day groups in that order; relevance-ordered results keep the
-      // order in which each day's first (most relevant) result appears.
-      { order: options.orderBy === 'date_desc' ? 'desc' : options.orderBy === 'date_asc' ? 'asc' : 'first-seen' }
-    );
+    const { formatDate, formatTime: clock } = createTimelineDateFormatters();
+    const resultsByDate = dateOrdered
+      ? groupByDate(limitedResults, item => item.created_at, { formatDate, order: options.orderBy === 'date_desc' ? 'desc' : 'asc' })
+      : groupAdjacent(limitedResults, item => formatDate(item.created_at));
 
     const lines: string[] = [];
     const observationCount = pagesMergedIndex ? limitedResults.filter(row => row.type === 'observation').length : observations.length;
@@ -912,40 +925,26 @@ export class SearchManager {
       lines.push(`### ${day}`);
       lines.push('');
 
-      const fileGroups: Array<{ file: string; rows: CombinedResult[] }> = [];
-      const groupsByFile = new Map<string, (typeof fileGroups)[number]>();
-      for (const result of dayResults) {
-        let file = 'General';
-        if (result.type === 'observation') {
-          file = extractFirstFile(result.data.files_modified, cwd, result.data.files_read);
-        }
-        // A date-ordered result can revisit a file. Only combine adjacent rows
-        // in that case, or the file heading would pull a later row out of order.
-        let group = dateOrdered ? fileGroups.at(-1) : groupsByFile.get(file);
-        if (group?.file !== file) {
-          group = { file, rows: [] };
-          fileGroups.push(group);
-          if (!dateOrdered) groupsByFile.set(file, group);
-        }
-        group.rows.push(result);
-      }
+      const fileGroups = groupAdjacent(dayResults, result => result.type === 'observation'
+        ? extractFirstFile(result.data.files_modified, cwd, result.data.files_read)
+        : 'General');
 
-      for (const { file, rows: fileResults } of fileGroups) {
+      for (const [file, fileResults] of fileGroups) {
         lines.push(`**${file}**`);
         lines.push(this.formatter.formatSearchTableHeader());
 
         let lastTime = '';
         for (const result of fileResults) {
           if (result.type === 'observation') {
-            const formatted = this.formatter.formatObservationSearchRow(result.data as ObservationSearchResult, lastTime);
+            const formatted = this.formatter.formatObservationSearchRow(result.data as ObservationSearchResult, lastTime, clock);
             lines.push(formatted.row);
             lastTime = formatted.time;
           } else if (result.type === 'session') {
-            const formatted = this.formatter.formatSessionSearchRow(result.data as SessionSummarySearchResult, lastTime);
+            const formatted = this.formatter.formatSessionSearchRow(result.data as SessionSummarySearchResult, lastTime, clock);
             lines.push(formatted.row);
             lastTime = formatted.time;
           } else {
-            const formatted = this.formatter.formatUserPromptSearchRow(result.data as UserPromptSearchResult, lastTime);
+            const formatted = this.formatter.formatUserPromptSearchRow(result.data as UserPromptSearchResult, lastTime, clock);
             lines.push(formatted.row);
             lastTime = formatted.time;
           }
@@ -967,11 +966,15 @@ export class SearchManager {
 
   private parseNumericAnchor(anchor: unknown): number | null {
     if (typeof anchor === 'number') return anchor;
+    if (typeof anchor !== 'string') return null;
     // Search output names observations "#123" (sessions "#S5", accepted below).
-    if (typeof anchor === 'string' && /^#?\d+$/.test(anchor.trim())) {
-      return Number(anchor.trim().replace(/^#/, ''));
-    }
-    return null;
+    const value = anchor.trim();
+    const id = value.replace(/^#/, '');
+    if (/^\d+$/.test(id)) return Number(id);
+    // A signed six-digit year is an ISO timestamp. Other numeric spellings
+    // like "-1" and "1.5" must reach ID validation before Date reads them as 2001.
+    if (/^[+-]\d{6}$/.test(value)) return null;
+    return id !== '' && Number.isFinite(Number(id)) ? NaN : null;
   }
 
   async timeline(args: any): Promise<any> {
@@ -1092,7 +1095,7 @@ export class SearchManager {
         timelineData = this.sessionStore.getTimelineAroundTimestamp(anchorEpoch, depthBefore, depthAfter, project, platformSource, readKeysForAnchor(sessions[0].project), branchScope);
       } else {
         const date = new Date(anchor);
-        if (isNaN(date.getTime())) {
+        if (isNaN(date.getTime()) || !isCalendarDatePrefix(anchor.trim())) {
           return {
             content: [{
               type: 'text' as const,
@@ -1142,7 +1145,7 @@ export class SearchManager {
       const anchorObs = filteredItems.find(item => item.type === 'observation' && item.data.id === anchorId);
       const anchorTitle = anchorObs && anchorObs.type === 'observation' ? ((anchorObs.data as ObservationSearchResult).title || 'Untitled') : 'Unknown';
       lines.push(`# Timeline for query: "${query}"`);
-      lines.push(`**Anchor:** Observation #${anchorId} - ${anchorTitle}`);
+      lines.push(`**Anchor:** Observation #${anchorId} - ${singleLineTitle(anchorTitle)}`);
     } else {
       lines.push(`# Timeline around anchor: ${anchorId}`);
     }
@@ -1197,10 +1200,8 @@ export class SearchManager {
       };
     }
 
-    // Relevance-ordered results: only add day headers, never
-    // reorder into chronological groups, or the most relevant match could
-    // print below a less relevant but more recent one.
-    const resultsByDate = groupByDate(results, obs => obs.created_at, { order: 'first-seen' });
+    const { formatDate, formatTime: clock } = createTimelineDateFormatters();
+    const resultsByDate = groupAdjacent(results, obs => formatDate(obs.created_at));
 
     const lines: string[] = [];
     if (keywordFallback) lines.push(KEYWORD_FALLBACK_NOTICE);
@@ -1212,7 +1213,7 @@ export class SearchManager {
       lines.push('');
       lines.push(this.formatter.formatTableHeader());
       for (const obs of dayResults) {
-        lines.push(this.formatter.formatObservationIndex(obs, 0));
+        lines.push(this.formatter.formatObservationIndex(obs, 0, clock));
       }
       lines.push('');
     }
@@ -1233,7 +1234,8 @@ export class SearchManager {
     const limit = parsedLimit > 0 ? parsedLimit : 3;
     const { platformSource } = normalized;
 
-    const sessions = this.sessionStore.getRecentSessionsWithStatus(project, limit, platformSource);
+    const readKeys = this.sessionStore.getProjectReadKeys([project]);
+    const sessions = this.sessionStore.getRecentSessionsWithStatus(project, limit, platformSource, readKeys);
 
     if (sessions.length === 0) {
       return {
@@ -1256,27 +1258,28 @@ export class SearchManager {
       lines.push('---');
       lines.push('');
 
-      if (session.has_summary) {
-        const summary = this.sessionStore.getSummaryForSession(session.memory_session_id, platformSource);
-        if (summary) {
-          const promptLabel = summary.prompt_number ? ` (Prompt #${summary.prompt_number})` : '';
-          lines.push(`**Summary${promptLabel}**`);
-          lines.push('');
+      // A later prompt can move to another checkout without starting a new session.
+      const summary = session.has_summary
+        ? this.sessionStore.getSummaryForSession(session.memory_session_id, platformSource, readKeys)
+        : null;
+      if (summary) {
+        const promptLabel = summary.prompt_number ? ` (Prompt #${summary.prompt_number})` : '';
+        lines.push(`**Summary${promptLabel}**`);
+        lines.push('');
 
-          if (summary.request) lines.push(`**Request:** ${summary.request}`);
-          if (summary.completed) lines.push(`**Completed:** ${summary.completed}`);
-          if (summary.learned) lines.push(`**Learned:** ${summary.learned}`);
-          if (summary.next_steps) lines.push(`**Next Steps:** ${summary.next_steps}`);
+        if (summary.request) lines.push(`**Request:** ${summary.request}`);
+        if (summary.completed) lines.push(`**Completed:** ${summary.completed}`);
+        if (summary.learned) lines.push(`**Learned:** ${summary.learned}`);
+        if (summary.next_steps) lines.push(`**Next Steps:** ${summary.next_steps}`);
 
-          const filesRead = parseJsonArray(summary.files_read);
-          if (filesRead.length > 0) lines.push(`**Files Read:** ${filesRead.join(', ')}`);
+        const filesRead = parseJsonArray(summary.files_read);
+        if (filesRead.length > 0) lines.push(`**Files Read:** ${filesRead.join(', ')}`);
 
-          const filesEdited = parseJsonArray(summary.files_edited);
-          if (filesEdited.length > 0) lines.push(`**Files Edited:** ${filesEdited.join(', ')}`);
+        const filesEdited = parseJsonArray(summary.files_edited);
+        if (filesEdited.length > 0) lines.push(`**Files Edited:** ${filesEdited.join(', ')}`);
 
-          const date = formatSystemLocaleDateTime(summary.created_at);
-          lines.push(`**Date:** ${date}`);
-        }
+        const date = formatSystemLocaleDateTime(summary.created_at);
+        lines.push(`**Date:** ${date}`);
       } else if (session.status === 'active') {
         lines.push('**In Progress**');
         lines.push('');
@@ -1285,7 +1288,7 @@ export class SearchManager {
           lines.push(`**Request:** ${session.user_prompt}`);
         }
 
-        const observations = this.sessionStore.getObservationsForSession(session.memory_session_id, platformSource);
+        const observations = this.sessionStore.getObservationsForSession(session.memory_session_id, platformSource, readKeys);
         if (observations.length > 0) {
           lines.push('');
           lines.push(`**Observations (${observations.length}):**`);

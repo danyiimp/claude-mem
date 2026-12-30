@@ -510,6 +510,52 @@ async function workerGetJson(
   }
 }
 
+interface TeamBrainHttpResult {
+  ok: boolean;
+  status: number;
+  text: string;
+  json: Record<string, unknown> | null;
+}
+
+async function workerTeamBrainRequest(
+  port: number,
+  method: "GET" | "POST",
+  path: string,
+  body: Record<string, unknown> | undefined,
+  logger: PluginLogger
+): Promise<TeamBrainHttpResult | null> {
+  if (!circuitAllow(logger)) return null;
+  try {
+    const response = await fetch(`${workerBaseUrl(port)}${path}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json", ..._workerAuth } : _workerAuth,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(WORKER_REQUEST_TIMEOUT_MS),
+    });
+    const text = await response.text();
+    // Semantic denials (409 unconfigured, 404 not_a_member) and upstream 502/504
+    // mean the local worker itself responded, so do not trip the worker breaker.
+    circuitOnSuccess(logger);
+    let json: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Plain text response (e.g. /api/teambrain/brief or /api/teambrain/search)
+    }
+    return { ok: response.ok, status: response.status, text, json };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    circuitOnFailure(logger);
+    if (_circuitState !== "OPEN") {
+      logger.warn(`[claude-mem] Worker ${method} ${path} failed: ${message}`);
+    }
+    return null;
+  }
+}
+
 /**
  * How captured observation text is escaped for one channel's Markdown. Only the
  * channels whose renderer honours a backslash escape get one: Telegram's legacy
@@ -770,20 +816,13 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     return baseProjectName;
   }
 
-  const sessionIds = new Map<string, string>();
-  const canonicalSessionKeys = new Map<string, string>();
-  const sessionAliasesByCanonicalKey = new Map<string, Set<string>>();
-  const recentPromptInits = new Map<string, number>();
+  type TrackedSession = { canonicalKey: string; contentSessionId: string; aliases: Set<string> };
+  const sessionsByKey = new Map<string, TrackedSession>();
+  const sessionsByAlias = new Map<string, TrackedSession>();
+  type RecentPromptInit = { contentSessionId: string; project: string; prompt: string; nativePromptId?: string; timestamp: number };
+  const recentPromptInits = new Set<RecentPromptInit>();
   const syncMemoryFile = userConfig.syncMemoryFile !== false; 
   const syncMemoryFileExclude = new Set(userConfig.syncMemoryFileExclude || []);
-
-  function getContentSessionId(sessionKey?: string): string {
-    const key = sessionKey || "default";
-    if (!sessionIds.has(key)) {
-      sessionIds.set(key, `openclaw-${key}-${Date.now()}`);
-    }
-    return sessionIds.get(key)!;
-  }
 
   function shouldInjectContext(ctx?: EventContext): boolean {
     if (!syncMemoryFile) return false;
@@ -799,62 +838,75 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     conversationId?: string;
   };
 
-  function getSessionAliases(ctx: SessionTrackingContext): string[] {
-    const aliases = new Set<string>();
-    for (const rawKey of [ctx.sessionKey, ctx.conversationId, ctx.channelId]) {
-      const key = typeof rawKey === "string" ? rawKey.trim() : "";
-      if (key) aliases.add(key);
-    }
-    if (aliases.size === 0) aliases.add("default");
-    return Array.from(aliases);
+  function resolveSessionContext(ctx: SessionTrackingContext) {
+    const [sessionKey, ...fallbacks] = [ctx.sessionKey, ctx.conversationId, ctx.channelId]
+      .map((key) => typeof key === "string" ? key.trim() : "");
+    const aliases = fallbacks.filter(Boolean);
+    if (!sessionKey && !aliases.length) aliases.push("default");
+
+    // Resumed sessions can share a channel without a fresh session_start.
+    // Only hooks missing a session key should follow a conversation or channel alias.
+    const session = sessionKey
+      ? sessionsByKey.get(sessionKey)
+      : aliases.map((alias) => sessionsByAlias.get(alias) ?? sessionsByKey.get(alias)).find(Boolean);
+    return { sessionKey, aliases, session };
   }
 
-  function rememberSessionContext(ctx: SessionTrackingContext): { canonicalKey: string; contentSessionId: string } {
-    const aliases = getSessionAliases(ctx);
-    let canonicalKey = aliases.find((alias) => canonicalSessionKeys.has(alias));
-    canonicalKey = canonicalKey ? canonicalSessionKeys.get(canonicalKey)! : aliases[0];
-    let aliasSet = sessionAliasesByCanonicalKey.get(canonicalKey);
-    if (!aliasSet) {
-      aliasSet = new Set([canonicalKey]);
-      sessionAliasesByCanonicalKey.set(canonicalKey, aliasSet);
-    }
+  function rememberSessionContext(ctx: SessionTrackingContext): TrackedSession {
+    const { sessionKey, aliases, session } = resolveSessionContext(ctx);
+    const canonicalKey = sessionKey || aliases[0];
+    const current = session ?? {
+      canonicalKey,
+      contentSessionId: `openclaw-${canonicalKey}-${Date.now()}`,
+      aliases: new Set<string>(),
+    };
+    if (sessionKey && !session) sessionsByKey.set(sessionKey, current);
     for (const alias of aliases) {
-      aliasSet.add(alias);
-      canonicalSessionKeys.set(alias, canonicalKey);
+      const previous = sessionsByAlias.get(alias);
+      if (previous === current) continue;
+      // A late session_end for the previous owner must leave this alias intact.
+      previous?.aliases.delete(alias);
+      current.aliases.add(alias);
+      sessionsByAlias.set(alias, current);
     }
-    const contentSessionId = getContentSessionId(canonicalKey);
-    for (const alias of aliasSet) {
-      sessionIds.set(alias, contentSessionId);
-    }
-    return { canonicalKey, contentSessionId };
+    return current;
   }
 
-  function shouldSkipDuplicatePromptInit(contentSessionId: string, project: string, prompt: string): boolean {
+  function shouldSkipDuplicatePromptInit(contentSessionId: string, project: string, prompt: string, nativePromptId?: string): boolean {
     const now = Date.now();
-    for (const [key, timestamp] of recentPromptInits) {
-      if (now - timestamp > 2000) recentPromptInits.delete(key);
+    let match: RecentPromptInit | undefined;
+    for (const init of recentPromptInits) {
+      if (now - init.timestamp > 2000) {
+        recentPromptInits.delete(init);
+        continue;
+      }
+      if (init.contentSessionId !== contentSessionId || init.project !== project || init.prompt !== prompt) continue;
+      if (nativePromptId && init.nativePromptId && init.nativePromptId !== nativePromptId) continue;
+      match = init;
     }
-    const cacheKey = `${contentSessionId}::${project}::${prompt}`;
-    const lastSeenAt = recentPromptInits.get(cacheKey);
-    recentPromptInits.set(cacheKey, now);
-    return typeof lastSeenAt === "number" && now - lastSeenAt <= 2000;
+    if (match) {
+      // If the legacy hook came first, remember the matching ID so the next
+      // user message with the same text can still start a distinct turn.
+      match.nativePromptId ??= nativePromptId;
+      match.timestamp = now;
+      return true;
+    }
+    recentPromptInits.add({ contentSessionId, project, prompt, nativePromptId, timestamp: now });
+    return false;
   }
 
   function clearSessionContext(ctx: SessionTrackingContext): void {
-    const aliases = getSessionAliases(ctx);
-    const canonicalKey = aliases
-      .map((alias) => canonicalSessionKeys.get(alias))
-      .find(Boolean) || aliases[0];
-    const knownAliases = sessionAliasesByCanonicalKey.get(canonicalKey) || new Set([canonicalKey, ...aliases]);
-    for (const alias of knownAliases) {
-      canonicalSessionKeys.delete(alias);
-      sessionIds.delete(alias);
-    }
-    sessionAliasesByCanonicalKey.delete(canonicalKey);
-    sessionIds.delete(canonicalKey);
+    const { session } = resolveSessionContext(ctx);
+    if (!session) return;
+    if (sessionsByKey.get(session.canonicalKey) === session) sessionsByKey.delete(session.canonicalKey);
+    for (const alias of session.aliases) sessionsByAlias.delete(alias);
   }
 
   const CONTEXT_CACHE_TTL_MS = 60_000;
+  // A backstop, not a budget: the worker fits memory plus the team brief into
+  // 10,000 characters (CONTEXT_OUTPUT_LIMIT, less teamBriefReserveChars), so
+  // only an unexpected answer is ever cut here.
+  const MAX_PROMPT_CONTEXT_CHARS = 16_000;
   const contextCache = new Map<string, { text: string; fetchedAt: number }>();
 
   async function getContextForPrompt(ctx?: EventContext): Promise<string | null> {
@@ -872,7 +924,7 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
 
     const contextText = await workerGetText(
       workerPort,
-      `/api/context/inject?projects=${encodeURIComponent(cacheKey)}`,
+      `/api/context/inject?projects=${encodeURIComponent(cacheKey)}&includeTeamBrief=true`,
       api.logger
     );
     if (contextText && contextText.trim().length > 0) {
@@ -894,7 +946,7 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     const { contentSessionId } = rememberSessionContext(ctx);
     const projectName = getProjectName(ctx);
 
-    if (shouldSkipDuplicatePromptInit(contentSessionId, projectName, promptText)) {
+    if (shouldSkipDuplicatePromptInit(contentSessionId, projectName, promptText, nativePromptId)) {
       api.logger.info(`[claude-mem] Skipping duplicate prompt init: contentSessionId=${contentSessionId} project=${projectName} via=${via}`);
       return;
     }
@@ -958,8 +1010,11 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
       shouldInjectContext(ctx) ? getContextForPrompt(ctx) : Promise.resolve(null),
     ]);
     if (contextText) {
+      const boundedContext = contextText.length > MAX_PROMPT_CONTEXT_CHARS
+        ? truncateText(contextText, MAX_PROMPT_CONTEXT_CHARS)
+        : contextText;
       api.logger.info(`[claude-mem] Context injected via system prompt for agent=${ctx.agentId ?? "unknown"}`);
-      return { appendSystemContext: contextText };
+      return { appendSystemContext: boundedContext };
     }
   });
 
@@ -1030,6 +1085,8 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
     if (Array.isArray(event.messages)) {
       for (let i = event.messages.length - 1; i >= 0; i--) {
         const message = event.messages[i];
+        // A blocked run can end with a user message and no reply of its own.
+        if (message?.role === "user") break;
         if (message?.role === "assistant") {
           if (typeof message.content === "string") {
             lastAssistantMessage = message.content;
@@ -1048,6 +1105,8 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
       contentSessionId,
       last_assistant_message: lastAssistantMessage,
       platformSource: PLATFORM_SOURCE,
+      // Without a time a private turn's reply is filed under the last public prompt.
+      enqueuedAtEpochMs: Date.now(),
     }, api.logger);
   });
 
@@ -1058,11 +1117,10 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
 
   api.on("gateway_start", async () => {
     circuitReset();
-    sessionIds.clear();
+    sessionsByKey.clear();
+    sessionsByAlias.clear();
     contextCache.clear();
     recentPromptInits.clear();
-    canonicalSessionKeys.clear();
-    sessionAliasesByCanonicalKey.clear();
     api.logger.info("[claude-mem] Gateway started — session tracking reset");
   });
 
@@ -1251,15 +1309,12 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
       }
 
       const parts = raw.split(/\s+/);
-      let depthAfter = 5;
-      let depthBefore = 5;
-
-      if (parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
-        depthAfter = parseLimit(parts.pop(), 5);
+      const depths: number[] = [];
+      while (depths.length < 2 && parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
+        depths.unshift(parseLimit(parts.pop(), 5));
       }
-      if (parts.length >= 2 && /^\d+$/.test(parts[parts.length - 1])) {
-        depthBefore = parseLimit(parts.pop(), 5);
-      }
+      const depthBefore = depths[0] ?? 5;
+      const depthAfter = depths[1] ?? 5;
 
       const query = parts.join(" ");
       const params = new URLSearchParams({
@@ -1300,13 +1355,213 @@ export default function claudeMemPlugin(api: OpenClawPluginApi): void {
           "Claude-Mem Worker Status",
           `Status: ${health.status || "unknown"}`,
           `Port: ${workerPort}`,
-          `Active sessions: ${sessionIds.size}`,
+          `Active sessions: ${new Set([...sessionsByKey.values(), ...sessionsByAlias.values()]).size}`,
           `Observation feed: ${connectionState}`,
         ].join("\n") };
       } catch {
         return { text: `Claude-Mem worker responded but returned unexpected data` };
       }
     },
+  });
+
+  function formatTeamSetupHint(startUrl?: unknown): string {
+    const urlLine = typeof startUrl === "string" && startUrl.trim() ? `\nSetup: ${startUrl.trim()}` : "";
+    return [
+      "TeamBrain is not configured on this install.",
+      "Join a team: npx claude-mem teambrain join <invite-link>",
+      "Or start a team: npx claude-mem teambrain start",
+    ].join("\n") + urlLine;
+  }
+
+  function formatTeamError(result: TeamBrainHttpResult, fallback: string): string {
+    const err = typeof result.json?.error === "string" ? result.json.error : fallback;
+    const fix = typeof result.json?.fix === "string" ? result.json.fix : "";
+    return fix ? `${err}\n${fix}` : err;
+  }
+
+  function formatTeamBoardText(teamName: string, board: Record<string, unknown>): string {
+    const lists = Array.isArray(board.lists) ? (board.lists as Array<Record<string, unknown>>) : [];
+    const findings = Array.isArray(board.findings) ? (board.findings as Array<Record<string, unknown>>) : [];
+    const lines: string[] = [`TeamBrain Board (${teamName})`];
+    if (findings.length > 0) {
+      lines.push("Alerts:");
+      for (const finding of findings.slice(0, 10)) {
+        const type = typeof finding.type === "string" ? finding.type : "alert";
+        const title = typeof finding.title === "string" ? finding.title : "Alert";
+        const subtitle = typeof finding.subtitle === "string" && finding.subtitle ? ` — ${finding.subtitle}` : "";
+        lines.push(`- [${type}] ${title}${subtitle}`);
+      }
+    }
+    if (lists.length === 0) {
+      if (findings.length === 0) {
+        lines.push("No active teammate tasks on the board right now.");
+      }
+      return lines.join("\n");
+    }
+    for (const list of lists.slice(0, 12)) {
+      const displayName = typeof list.display_name === "string" && list.display_name ? list.display_name : "Teammate";
+      const project = typeof list.project === "string" ? list.project : "";
+      const name = typeof list.name === "string" ? list.name : "Work";
+      const stateLabel = list.closed === true ? "closed" : "open";
+      lines.push(`[${stateLabel}] ${displayName}${project ? ` · ${project}` : ""} · ${name}`);
+      const tasks = Array.isArray(list.tasks) ? (list.tasks as Array<Record<string, unknown>>) : [];
+      for (const task of tasks.slice(0, 5)) {
+        const taskName = typeof task.name === "string" ? task.name : "";
+        if (!taskName) continue;
+        const taskStatus = typeof task.status === "string" && task.status ? ` [${task.status}]` : "";
+        lines.push(`  - ${taskName}${taskStatus}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  async function runTeamSearch(rawArgs: string): Promise<string> {
+    const raw = rawArgs.trim();
+    if (!raw) {
+      return "Usage: /claude-mem-team-search <query> [limit]";
+    }
+    const pieces = raw.split(/\s+/);
+    const maybeLimit = pieces[pieces.length - 1];
+    const hasTrailingLimit = pieces.length >= 2 && /^\d+$/.test(maybeLimit);
+    const limit = hasTrailingLimit ? parseLimit(maybeLimit, 10) : 10;
+    const query = hasTrailingLimit ? pieces.slice(0, -1).join(" ") : raw;
+
+    const res = await workerTeamBrainRequest(
+      workerPort,
+      "POST",
+      "/api/teambrain/search",
+      { query, limit },
+      api.logger,
+    );
+    if (!res) {
+      return "Claude-Mem TeamBrain search failed (worker unavailable).";
+    }
+    if (!res.ok) {
+      return formatTeamError(res, `TeamBrain search failed (HTTP ${res.status}).`);
+    }
+    const body = res.text.trim() || `TeamBrain found nothing your team shared for "${query}".`;
+    return [`TeamBrain Search: "${query}"`, body].join("\n");
+  }
+
+  async function handleTeamCommand(ctx: PluginCommandContext): Promise<{ text: string }> {
+    const raw = ctx.args?.trim() || "";
+    const firstSpace = raw.search(/\s/);
+    const sub = (firstSpace === -1 ? raw : raw.slice(0, firstSpace)).toLowerCase();
+    const rest = firstSpace === -1 ? "" : raw.slice(firstSpace).trim();
+
+    if (sub === "help") {
+      return {
+        text: [
+          "TeamBrain commands:",
+          "/claude_mem_team [status] — team status and project brief",
+          "/claude_mem_team brief [project] — team brief for a project",
+          "/claude_mem_team board — active teammate tasks and collision alerts",
+          "/claude_mem_team search <query> [limit] — search shared team memories",
+        ].join("\n"),
+      };
+    }
+
+    if (sub === "search") {
+      return { text: await runTeamSearch(rest) };
+    }
+
+    const statusRes = await workerTeamBrainRequest(workerPort, "GET", "/api/teambrain/status", undefined, api.logger);
+    if (!statusRes) {
+      return { text: `Claude-Mem worker unreachable at port ${workerPort}` };
+    }
+    if (!statusRes.ok) {
+      return { text: formatTeamError(statusRes, `TeamBrain status unavailable (HTTP ${statusRes.status}).`) };
+    }
+    if (statusRes.json?.configured !== true) {
+      return { text: formatTeamSetupHint(statusRes.json?.startUrl) };
+    }
+
+    const teams = Array.isArray(statusRes.json?.teams) ? (statusRes.json.teams as Array<Record<string, unknown>>) : [];
+    const selectedId = typeof statusRes.json?.selectedTeamId === "string" ? statusRes.json.selectedTeamId : "";
+    const activeTeam = (selectedId
+      ? teams.find((team) => String(team.id ?? "").toLowerCase() === selectedId.toLowerCase())
+      : undefined) ?? teams[0];
+    if (!activeTeam || typeof activeTeam.id !== "string" || !activeTeam.id) {
+      return { text: formatTeamSetupHint(statusRes.json?.startUrl) };
+    }
+
+    const teamName = typeof activeTeam.name === "string" && activeTeam.name.trim() ? activeTeam.name.trim() : activeTeam.id;
+
+    if (sub === "board") {
+      const boardRes = await workerTeamBrainRequest(
+        workerPort,
+        "GET",
+        `/api/teambrain/board?team_id=${encodeURIComponent(activeTeam.id)}`,
+        undefined,
+        api.logger,
+      );
+      if (!boardRes) {
+        return { text: `Claude-Mem worker unreachable at port ${workerPort}` };
+      }
+      if (!boardRes.ok) {
+        return { text: formatTeamError(boardRes, `TeamBrain board unavailable (HTTP ${boardRes.status}).`) };
+      }
+      return { text: formatTeamBoardText(teamName, boardRes.json ?? {}) };
+    }
+
+    if (sub === "brief") {
+      const project = rest || baseProjectName;
+      const briefRes = await workerTeamBrainRequest(
+        workerPort,
+        "GET",
+        `/api/teambrain/brief?project=${encodeURIComponent(project)}`,
+        undefined,
+        api.logger,
+      );
+      if (!briefRes) {
+        return { text: `Claude-Mem worker unreachable at port ${workerPort}` };
+      }
+      if (!briefRes.ok) {
+        return { text: formatTeamError(briefRes, `TeamBrain brief unavailable (HTTP ${briefRes.status}).`) };
+      }
+      return { text: briefRes.text.trim() || `TeamBrain (${teamName}) has nothing for ${project} right now.` };
+    }
+
+    const lines = [
+      `TeamBrain: ${teamName}`,
+      `Role: ${typeof activeTeam.role === "string" ? activeTeam.role : "member"}`,
+      `Broadcasting: ${activeTeam.broadcasting === true ? "yes" : "no"}`,
+    ];
+    if (typeof activeTeam.seatsUsed === "number" && typeof activeTeam.seatLimit === "number") {
+      lines.push(`Seats: ${activeTeam.seatsUsed}/${activeTeam.seatLimit}`);
+    }
+    const briefRes = await workerTeamBrainRequest(
+      workerPort,
+      "GET",
+      `/api/teambrain/brief?project=${encodeURIComponent(baseProjectName)}`,
+      undefined,
+      api.logger,
+    );
+    if (briefRes?.ok && briefRes.text.trim()) {
+      lines.push("", briefRes.text.trim());
+    }
+    return { text: lines.join("\n") };
+  }
+
+  api.registerCommand({
+    name: "claude_mem_team",
+    description: "Show TeamBrain status, brief, board, or search team memories",
+    acceptsArgs: true,
+    handler: handleTeamCommand,
+  });
+
+  api.registerCommand({
+    name: "claude-mem-team",
+    description: "Show TeamBrain status, brief, board, or search team memories",
+    acceptsArgs: true,
+    handler: handleTeamCommand,
+  });
+
+  api.registerCommand({
+    name: "claude-mem-team-search",
+    description: "Search TeamBrain shared memories across your team",
+    acceptsArgs: true,
+    handler: async (ctx) => runTeamSearch(ctx.args ?? ""),
   });
 
   api.logger.info(`[claude-mem] OpenClaw plugin loaded — v1.0.0 (worker: ${_workerHost}:${workerPort})`);

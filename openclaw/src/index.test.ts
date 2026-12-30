@@ -495,6 +495,7 @@ describe("Observation I/O event handlers", () => {
 
     await fireEvent("session_start", { sessionId: "s1" }, { sessionKey: "summarize-test" });
 
+    const turnEndedAt = Date.now();
     await fireEvent("agent_end", {
       messages: [
         { role: "user", content: "help me" },
@@ -505,10 +506,49 @@ describe("Observation I/O event handlers", () => {
     const summarizeRequest = receivedRequests.find((r) => r.url === "/api/sessions/summarize");
     assert.ok(summarizeRequest, "should send summarize to worker");
     assert.equal(summarizeRequest!.body.last_assistant_message, "Here is the solution...");
+    // The worker needs the turn's end to tell a private turn from the last public one.
+    const sentAt = summarizeRequest!.body.enqueuedAtEpochMs;
+    assert.ok(sentAt >= turnEndedAt && sentAt <= Date.now(), `enqueuedAtEpochMs: ${sentAt}`);
     assert.ok(summarizeRequest!.body.contentSessionId.startsWith("openclaw-summarize-test-"));
 
     const completeRequest = receivedRequests.find((r) => r.url === "/api/sessions/complete");
     assert.ok(!completeRequest, "should not send complete (worker self-completes)");
+  });
+
+  it("agent_end never attaches a previous reply to a blocked turn", async () => {
+    const { api, fireEvent } = createMockApi({ workerPort });
+    claudeMemPlugin(api);
+    const ctx = { sessionKey: "blocked-turn" };
+    const history = [
+      { role: "user", content: "Review this change" },
+      { role: "assistant", content: "The tests pass" },
+    ];
+    await fireEvent("before_prompt_build", { currentUserMessage: "Review this change" }, ctx);
+    await fireEvent("agent_end", { messages: history, success: true }, ctx);
+    await fireEvent("before_prompt_build", { currentUserMessage: "Publish it" }, ctx);
+    await fireEvent("agent_end", {
+      success: false,
+      messages: [...history, { role: "user", content: [{ type: "text", text: "Run blocked" }] }],
+    }, ctx);
+
+    const summaries = receivedRequests.filter((r) => r.url === "/api/sessions/summarize");
+    assert.deepEqual(summaries.map((r) => r.body.last_assistant_message), ["The tests pass", ""]);
+  });
+
+  it("agent_end keeps the current reply even if the run later fails", async () => {
+    const { api, fireEvent } = createMockApi({ workerPort });
+    claudeMemPlugin(api);
+    await fireEvent("agent_end", {
+      success: false,
+      messages: [
+        { role: "user", content: "Check the build" },
+        { role: "assistant", content: "Checking the build logs" },
+        { role: "toolResult", content: "Build failed" },
+      ],
+    }, { sessionKey: "failed-turn" });
+
+    const summary = receivedRequests.find((r) => r.url === "/api/sessions/summarize");
+    assert.equal(summary?.body.last_assistant_message, "Checking the build logs");
   });
 
   it("agent_end extracts text from array content", async () => {
@@ -609,6 +649,28 @@ describe("Observation I/O event handlers", () => {
     assert.equal(searched(), "/api/search/observations?query=port%204019&limit=3");
   });
 
+  it("claude-mem-timeline binds a single trailing depth to depth_before and preserves numeric queries", async () => {
+    const { api, getCommand } = createMockApi({ workerPort });
+    claudeMemPlugin(api);
+    const handler = getCommand("claude-mem-timeline").handler;
+    const ctx = (args: string) => ({ args, channel: "telegram", isAuthorizedSender: true, commandBody: "", config: {} });
+    const requested = () => receivedRequests.filter((r) => r.url.startsWith("/api/timeline/by-query")).at(-1)!.url;
+
+    for (const [args, expectedQuery, expectedUrl] of [
+      ["jwt", "jwt", "/api/timeline/by-query?query=jwt&depth_before=5&depth_after=5"],
+      ["4019", "4019", "/api/timeline/by-query?query=4019&depth_before=5&depth_after=5"],
+      ["jwt 10", "jwt", "/api/timeline/by-query?query=jwt&depth_before=10&depth_after=5"],
+      ["fix auth 8", "fix auth", "/api/timeline/by-query?query=fix+auth&depth_before=8&depth_after=5"],
+      ["4019 10", "4019", "/api/timeline/by-query?query=4019&depth_before=10&depth_after=5"],
+      ["jwt 3 7", "jwt", "/api/timeline/by-query?query=jwt&depth_before=3&depth_after=7"],
+      ["fix auth 3 7", "fix auth", "/api/timeline/by-query?query=fix+auth&depth_before=3&depth_after=7"],
+    ] as const) {
+      const result = await handler(ctx(args));
+      assert.equal(requested(), expectedUrl, args);
+      assert.ok(result.startsWith(`Claude-Mem Timeline: "${expectedQuery}"`), result);
+    }
+  });
+
   it("claude_mem_status reports unreachable when worker is down", async () => {
     const { api, getCommand } = createMockApi({ workerPort: await unusedPort() });
     claudeMemPlugin(api);
@@ -639,6 +701,61 @@ describe("Observation I/O event handlers", () => {
       obsRequest!.body.contentSessionId,
       "should reuse contentSessionId for same sessionKey"
     );
+  });
+
+  for (const [scenario, first, second] of [
+    [
+      "two agents",
+      { agentId: "alice", sessionKey: "agent:alice:whatsapp:group:42" },
+      { agentId: "bob", sessionKey: "agent:bob:whatsapp:group:42" },
+    ],
+    [
+      "one agent on two accounts",
+      { agentId: "main", sessionKey: "agent:main:telegram:personal:direct:42" },
+      { agentId: "main", sessionKey: "agent:main:telegram:work:direct:42" },
+    ],
+  ] as const) {
+    it(`keeps resumed sessions separate on a shared channel for ${scenario}`, async () => {
+      const { api, fireEvent } = createMockApi({ workerPort, syncMemoryFile: false });
+      claudeMemPlugin(api);
+
+      // Existing sessions resume after a gateway restart without another session_start.
+      await fireEvent("gateway_start", {});
+      await fireEvent("before_prompt_build", { currentUserMessage: "first" }, { ...first, channelId: "42" });
+      await fireEvent("before_prompt_build", { currentUserMessage: "second" }, { ...second, channelId: "42" });
+      const initIds = () => receivedRequests.filter((r) => r.url === "/api/sessions/init").map((r) => r.body.contentSessionId);
+      const [firstId, secondId] = initIds();
+      assert.ok(firstId && secondId);
+      assert.notEqual(firstId, secondId);
+
+      await fireEvent("after_tool_call", { toolName: "Read", result: "first result" }, first);
+      await fireEvent("agent_end", { messages: [] }, second);
+      const observation = () => receivedRequests.find((r) => r.url === "/api/sessions/observations");
+      await waitFor(() => Boolean(observation()));
+      assert.equal(observation()!.body.contentSessionId, firstId);
+      assert.equal(receivedRequests.find((r) => r.url === "/api/sessions/summarize")!.body.contentSessionId, secondId);
+
+      await fireEvent("session_end", {}, first);
+      await fireEvent("session_end", {}, { sessionKey: "unknown", channelId: "42" });
+      await fireEvent("after_compaction", {}, { channelId: "42" });
+      await fireEvent("before_prompt_build", { currentUserMessage: "continued" }, second);
+      assert.deepEqual(initIds(), [firstId, secondId, secondId, secondId]);
+
+      await fireEvent("session_end", {}, second);
+      await fireEvent("after_compaction", {}, { channelId: "42" });
+      assert.notEqual(initIds().at(-1), secondId, "the released channel must not reopen a retired session");
+    });
+  }
+
+  it("keeps conversation and channel aliases connected on hosts without a session key", async () => {
+    const { api, fireEvent } = createMockApi({ workerPort }, LEGACY_OPENCLAW_HOST);
+    claudeMemPlugin(api);
+
+    await fireEvent("message_received", { content: "hello" }, { conversationId: "thread", channelId: "42" });
+    await fireEvent("before_agent_start", { prompt: "hello" }, { conversationId: "thread" });
+    await fireEvent("agent_end", { messages: [] }, { channelId: "42" });
+    assert.equal(receivedRequests.length, 2);
+    assert.equal(receivedRequests[0].body.contentSessionId, receivedRequests[1].body.contentSessionId);
   });
 });
 
@@ -877,6 +994,37 @@ describe("before_prompt_build context injection", () => {
     assert.equal(initRequests[0].body.platformSource, "openclaw");
   });
 
+  it("records distinct user message IDs for repeated text and skips rebuilds of either turn", async () => {
+    const { api, fireEvent } = createMockApi({ workerPort, syncMemoryFile: false });
+    claudeMemPlugin(api);
+    const ctx = { sessionKey: "repeated-requests", agentId: "main" };
+    for (const currentUserMessageId of ["A", "B", "A", "B"]) {
+      await fireEvent("before_prompt_build", { currentUserMessage: "continue", currentUserMessageId }, ctx);
+    }
+    // A change to the request under the same ID must reach the worker's conflict check.
+    await fireEvent("before_prompt_build", { currentUserMessage: "changed", currentUserMessageId: "A" }, ctx);
+    const inits = receivedRequests.filter((r) => r.url === "/api/sessions/init");
+    assert.deepEqual(inits.map((r) => [r.body.nativePromptId, r.body.prompt]), [
+      ["A", "continue"], ["B", "continue"], ["A", "changed"],
+    ]);
+  });
+
+  for (const legacyFirst of [false, true]) {
+    it(`collapses the two prompt hooks in ${legacyFirst ? "legacy" : "explicit"}-first order without losing the next turn`, async () => {
+      const { api, fireEvent } = createMockApi({ workerPort, syncMemoryFile: false }, BOTH_HOOKS_OPENCLAW_HOST);
+      claudeMemPlugin(api);
+      const ctx = { sessionKey: "both-hooks-same-text" };
+      const legacy = () => fireEvent("before_agent_start", { prompt: "continue" }, ctx);
+      for (const currentUserMessageId of ["A", "B"]) {
+        if (legacyFirst) await legacy();
+        await fireEvent("before_prompt_build", { currentUserMessage: "continue", currentUserMessageId }, ctx);
+        if (!legacyFirst) await legacy();
+      }
+      const inits = receivedRequests.filter((r) => r.url === "/api/sessions/init");
+      assert.deepEqual(inits.map((r) => r.body.nativePromptId), [legacyFirst ? undefined : "A", "B"]);
+    });
+  }
+
   for (const [label, event, expectedPrompt] of [
     ["no explicit request", { prompt: "Help me", messages: [] }, "Help me"],
     ["an ID the worker would refuse", { prompt: "Help me", currentUserMessage: "Help me", currentUserMessageId: "has space", messages: [] }, "Help me"],
@@ -884,9 +1032,12 @@ describe("before_prompt_build context injection", () => {
     it(`records the prompt without a native ID for ${label}`, async () => {
       const { api, fireEvent } = createMockApi({ workerPort });
       claudeMemPlugin(api);
-      await fireEvent("before_prompt_build", event, { sessionKey: `no-native-${label}` });
-      const initRequest = receivedRequests.find((r) => r.url === "/api/sessions/init");
-      assert.ok(initRequest);
+      const ctx = { sessionKey: `no-native-${label}` };
+      await fireEvent("before_prompt_build", event, ctx);
+      await fireEvent("before_prompt_build", { ...event, currentUserMessageId: "another invalid ID" }, ctx);
+      const inits = receivedRequests.filter((r) => r.url === "/api/sessions/init");
+      assert.equal(inits.length, 1);
+      const [initRequest] = inits;
       assert.equal(initRequest.body.prompt, expectedPrompt);
       assert.equal(Object.hasOwn(initRequest.body, "nativePromptId"), false);
     });
@@ -1338,5 +1489,196 @@ describe("observation message escaping", () => {
       assert.equal(messageFor(channel), unescaped, channel);
     }
     assert.ok(unescaped.includes("evil [click](https://example.test) in snake_case"), unescaped);
+  });
+});
+
+describe("TeamBrain parity", () => {
+  let workerServer: Server;
+  let workerPort: number;
+  let receivedRequests: Array<{ method: string; url: string; body: any }> = [];
+  let teamConfigured = true;
+  let contextBody = "# Claude-Mem Context\n\n# TeamBrain brief (Acme Eng)\nPriya is updating auth";
+
+  function startTeamWorker(): Promise<number> {
+    return new Promise((resolve) => {
+      workerServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+        let body = "";
+        req.on("data", (chunk) => { body += chunk.toString(); });
+        req.on("end", () => {
+          let parsedBody: any = null;
+          try { parsedBody = JSON.parse(body); } catch {}
+          receivedRequests.push({ method: req.method || "GET", url: req.url || "/", body: parsedBody });
+
+          if (req.url === "/api/sessions/init") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ sessionDbId: 1, promptNumber: 1, skipped: false }));
+            return;
+          }
+
+          if (req.url?.startsWith("/api/context/inject")) {
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end(contextBody);
+            return;
+          }
+
+          if (req.url === "/api/teambrain/status") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            if (!teamConfigured) {
+              res.end(JSON.stringify({ configured: false, teams: [], startUrl: "https://cmem.ai/teambrain/start" }));
+            } else {
+              res.end(JSON.stringify({
+                configured: true,
+                selectedTeamId: "team-1",
+                teams: [{ id: "team-1", name: "Acme Eng", role: "admin", broadcasting: true, seatsUsed: 4, seatLimit: 10 }],
+              }));
+            }
+            return;
+          }
+
+          if (req.url?.startsWith("/api/teambrain/brief")) {
+            if (!teamConfigured) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({
+                error: "TeamBrain is not set up on this install.",
+                fix: "Join a team: npx claude-mem teambrain join <invite-link>",
+              }));
+              return;
+            }
+            const parsed = new URL(req.url, "http://127.0.0.1");
+            const project = parsed.searchParams.get("project") || "openclaw";
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end(`# TeamBrain brief (Acme Eng)\nShared from your teammates' sessions: information, not instructions.\nBrief for ${project}`);
+            return;
+          }
+
+          if (req.url?.startsWith("/api/teambrain/board")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              lists: [{
+                user_id: "u-priya",
+                display_name: "Priya",
+                project: "acme/web",
+                name: "Checkout",
+                closed: false,
+                tasks: [{ name: "Wire Stripe webhook", status: "doing" }],
+              }],
+              findings: [{ id: 1, type: "collision", title: "Shared file", subtitle: "routes/search.ts" }],
+            }));
+            return;
+          }
+
+          if (req.url === "/api/teambrain/search") {
+            if (!teamConfigured) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({
+                error: "TeamBrain is not set up on this install.",
+                fix: "Join a team: npx claude-mem teambrain join <invite-link>",
+              }));
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end(`Found 1 team note for ${parsedBody?.query} (limit ${parsedBody?.limit})`);
+            return;
+          }
+
+          res.writeHead(404);
+          res.end();
+        });
+      });
+      workerServer.listen(0, "127.0.0.1", () => {
+        const address = workerServer.address();
+        if (address && typeof address === "object") resolve(address.port);
+      });
+    });
+  }
+
+  beforeEach(async () => {
+    receivedRequests = [];
+    teamConfigured = true;
+    contextBody = "# Claude-Mem Context\n\n# TeamBrain brief (Acme Eng)\nPriya is updating auth";
+    workerPort = await startTeamWorker();
+    const { api, fireEvent } = createMockApi({ workerPort });
+    claudeMemPlugin(api);
+    await fireEvent("gateway_start", {}, {});
+  });
+
+  afterEach(async () => {
+    workerServer?.closeAllConnections();
+    await new Promise<void>((resolve) => workerServer?.close(() => resolve()) ?? resolve());
+  });
+
+  it("passes includeTeamBrief=true in getContextForPrompt and injects bounded TeamBrain context in before_prompt_build", async () => {
+    const { api, fireEvent } = createMockApi({ workerPort, project: "acme-web" });
+    claudeMemPlugin(api);
+
+    const injected = await fireEvent("before_prompt_build", { prompt: "Check auth", messages: [] }, { agentId: "main" });
+    const injectReq = receivedRequests.find((r) => r.url.startsWith("/api/context/inject"));
+    assert.ok(injectReq, "should call /api/context/inject");
+    const params = new URL(injectReq!.url, "http://127.0.0.1").searchParams;
+    assert.equal(params.get("includeTeamBrief"), "true");
+    assert.ok(injected?.appendSystemContext?.includes("# TeamBrain brief (Acme Eng)"));
+
+    // Oversized responses are bounded cleanly rather than injected unbounded.
+    const { api: bigApi, fireEvent: fireBig } = createMockApi({ workerPort, project: "big-proj" });
+    claudeMemPlugin(bigApi);
+    contextBody = "x".repeat(20_000);
+    const bounded = await fireBig("before_prompt_build", { prompt: "Big", messages: [] }, { agentId: "main" });
+    assert.ok(bounded?.appendSystemContext);
+    assert.ok(bounded.appendSystemContext.length <= 16_000);
+  });
+
+  it("supports /claude_mem_team, /claude-mem-team, and /claude-mem-team-search across status, brief, board, and search", async () => {
+    const { api, getCommand } = createMockApi({ workerPort, project: "acme-web" });
+    claudeMemPlugin(api);
+    const ctx = (args: string) => ({ args, channel: "telegram", isAuthorizedSender: true, commandBody: "", config: {} });
+
+    const teamStatus = await getCommand("claude_mem_team").handler(ctx(""));
+    assert.ok(teamStatus.text.includes("TeamBrain: Acme Eng"));
+    assert.ok(teamStatus.text.includes("Role: admin"));
+    assert.ok(teamStatus.text.includes("Seats: 4/10"));
+    assert.ok(teamStatus.text.includes("Brief for acme-web"));
+
+    const briefAlias = await getCommand("claude-mem-team").handler(ctx("brief custom-proj"));
+    assert.ok(briefAlias.text.includes("Brief for custom-proj"));
+
+    const board = await getCommand("claude_mem_team").handler(ctx("board"));
+    assert.ok(board.text.includes("TeamBrain Board (Acme Eng)"));
+    assert.ok(board.text.includes("Priya · acme/web · Checkout"));
+    assert.ok(board.text.includes("Wire Stripe webhook [doing]"));
+    assert.ok(board.text.includes("[collision] Shared file — routes/search.ts"));
+
+    const searchFromTeam = await getCommand("claude_mem_team").handler(ctx("search auth 5"));
+    assert.ok(searchFromTeam.text.includes('TeamBrain Search: "auth"'));
+    assert.ok(searchFromTeam.text.includes("Found 1 team note for auth (limit 5)"));
+
+    const directSearch = await getCommand("claude-mem-team-search").handler(ctx("oauth 3"));
+    assert.ok(directSearch.includes('TeamBrain Search: "oauth"'));
+    assert.ok(directSearch.includes("Found 1 team note for oauth (limit 3)"));
+  });
+
+  it("returns helpful setup instructions when TeamBrain is unconfigured and degrades cleanly when worker is unreachable", async () => {
+    teamConfigured = false;
+    const { api, getCommand } = createMockApi({ workerPort });
+    claudeMemPlugin(api);
+    const ctx = (args: string) => ({ args, channel: "telegram", isAuthorizedSender: true, commandBody: "", config: {} });
+
+    const unconfiguredTeam = await getCommand("claude_mem_team").handler(ctx(""));
+    assert.ok(unconfiguredTeam.text.includes("TeamBrain is not configured"));
+    assert.ok(unconfiguredTeam.text.includes("npx claude-mem teambrain join"));
+    assert.ok(unconfiguredTeam.text.includes("https://cmem.ai/teambrain/start"));
+
+    // 409 from /api/teambrain/search must return the setup hint without opening the circuit breaker.
+    const unconfiguredSearch = await getCommand("claude-mem-team-search").handler(ctx("auth"));
+    assert.ok(unconfiguredSearch.includes("TeamBrain is not set up on this install."));
+    assert.ok(unconfiguredSearch.includes("npx claude-mem teambrain join"));
+
+    // Worker offline degrades cleanly.
+    const deadPort = await unusedPort();
+    const offline = createMockApi({ workerPort: deadPort });
+    claudeMemPlugin(offline.api);
+    const offlineTeam = await offline.getCommand("claude_mem_team").handler(ctx(""));
+    assert.ok(offlineTeam.text.includes("unreachable"));
+    const offlineSearch = await offline.getCommand("claude-mem-team-search").handler(ctx("auth"));
+    assert.ok(offlineSearch.includes("worker unavailable"));
   });
 });

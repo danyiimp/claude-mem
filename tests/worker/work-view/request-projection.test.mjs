@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { buildHumanRequests, conversationKey, humanRequestTitle, isHumanActionRequest, REQUEST_MEDIA_PREVIEW_LIMIT, requestText } from '../../../src/services/work-view/request-projection.mjs';
+import { buildHumanRequests, conversationKey, copiesOpeningAsk, humanRequestTitle, isHumanActionRequest, placeholderTitleFromAsk, REQUEST_MEDIA_PREVIEW_LIMIT, requestText } from '../../../src/services/work-view/request-projection.mjs';
 
 const session = { id: 7, platform_source: 'codex', content_session_id: 'native-seven', user_prompt: 'Build a live tracker of my work.', started_at_epoch: 1 };
 const prompts = [
@@ -137,6 +137,69 @@ test('an abbreviation does not end the title of an ask', () => {
     assert.equal(humanRequestTitle(ask), ask);
   assert.equal(humanRequestTitle('Raise the timeout to 500 ms. Then test it'), 'Raise the timeout to 500 ms.');
   assert.equal(humanRequestTitle('fix the login. then add tests'), 'fix the login.');
+});
+
+test('a Chinese or Japanese sentence ends the title of an ask', () => {
+  for (const [ask, expected] of [
+    ['修复登录页面的错误。然后把它部署到生产环境。', '修复登录页面的错误。'],
+    ['为什么测试会失败？请检查日志。', '为什么测试会失败？'],
+    ['ログイン画面を直して！！そのあとテストを追加して。', 'ログイン画面を直して！！'],
+    ['把按钮改成“保存。”然后运行测试', '把按钮改成“保存。”然后运行测试'],
+    ['把按钮改成"保存。"然后运行测试', '把按钮改成"保存。"然后运行测试'],
+    ['把标题改成《你好！》然后运行测试', '把标题改成《你好！》然后运行测试'],
+    ['修复(见上文。)的错误', '修复(见上文。)的错误'],
+    ['修复 `a。b` 的解析。然后添加测试。', '修复 a。b 的解析。'],
+  ]) assert.equal(humanRequestTitle(ask), expected);
+});
+
+test('punctuation inside inline code does not end the title of an ask', () => {
+  for (const [ask, expected] of [
+    ['Fix `git add .; git commit` handling in work-product.mjs.', 'Fix git add .; git commit handling in work-product.mjs.'],
+    ['Why does `git add .` stage ignored files?', 'Why does git add . stage ignored files?'],
+    ['Why does `cmd1; cmd2` fail on Windows?', 'Why does cmd1; cmd2 fail on Windows?'],
+    ['Debug `SELECT * FROM obs; DROP TABLE x` escaping in search.', 'Debug SELECT * FROM obs; DROP TABLE x escaping in search.'],
+    ['Fix `foo. bar` parsing in tokenizer. Then add tests.', 'Fix foo. bar parsing in tokenizer.'],
+    ['Check `a! b` and `c? d` in parser. Next step.', 'Check a! b and c? d in parser.'],
+    ['Check [`foo; bar`](https://example.com) in parser. Then ship.', 'Check foo; bar in parser.'],
+    ['Fix **`a; b`** handling. Then ship.', 'Fix a; b handling.'],
+    ['Fix ``use `foo; bar` `` handling. Then test.', 'Fix use `foo; bar` handling.'],
+    ['Use ``use `foo; bar` ``. Then test.', 'Use use `foo; bar`.'],
+    ['Fix `` typo in `a; b`. Then test.', 'Fix `` typo in a; b.'],
+    ['Use ` foo `. Then test.', 'Use foo.'],
+  ]) assert.equal(humanRequestTitle(ask), expected, ask);
+  const ask = 'Fix `git add .; git commit` handling in work-product.mjs. Then add tests.';
+  assert.equal(placeholderTitleFromAsk(ask), 'Fix git add .; git commit handling in work-product.mjs.');
+  assert.equal(copiesOpeningAsk('Fix git add .; git commit handling in work-product.mjs.', ask), true);
+});
+
+test('request titles keep operators and calls inside inline code while unwrapping surrounding Markdown', () => {
+  for (const [ask, expected] of [
+    ['Fix `x**2 + y**2` in the formula. Then test.', 'Fix x**2 + y**2 in the formula.'],
+    ['Compare `x**2` and `y**2` in **math**.', 'Compare x**2 and y**2 in math.'],
+    ['Check [`items[index](value)`](https://example.com) now.', 'Check items[index](value) now.'],
+    ['Fix **``use `a; b` in items[i](x)``**. Then test.', 'Fix use `a; b` in items[i](x).'],
+    ['Check [the guide](example/`ref) and `a[i](v)`.', 'Check the guide and a[i](v).'],
+    ['Explain \u{0}0\u{0} then `a[i](x)`.', 'Explain \u{0}0\u{0} then a[i](x).'],
+  ]) assert.equal(humanRequestTitle(ask), expected, ask);
+});
+
+test('a recorded request keeps the call and recognizes its previous placeholder', () => {
+  const ask = 'Explain `items[index](value)` in the dispatcher. Then test.';
+  const title = 'Explain items[index](value) in the dispatcher.';
+  assert.equal(placeholderTitleFromAsk(ask), title);
+  assert.equal(copiesOpeningAsk(title, ask), true);
+  assert.equal(copiesOpeningAsk('Explain itemsindex in the dispatcher.', ask), true);
+});
+
+test('sentence boundaries after inline code and unclosed or empty backticks still split', () => {
+  for (const [ask, expected] of [
+    ['Use `a; b`. Then test.', 'Use a; b.'],
+    ['Use `a; b`. Then run `c; d`. Then ship.', 'Use a; b.'],
+    ['Update `foo.bar`! Next step.', 'Update foo.bar!'],
+    ['Run `cmd1; cmd2`; then verify.', 'Run cmd1; cmd2'],
+    ['Fix `typo. Then test.', 'Fix `typo.'],
+    ['Fix `` empty backticks. Then test.', 'Fix `` empty backticks.'],
+  ]) assert.equal(humanRequestTitle(ask), expected, ask);
 });
 
 test('vague assurances and testing permission do not override a later actionable request', () => {

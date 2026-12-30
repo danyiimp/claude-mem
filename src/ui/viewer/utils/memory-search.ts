@@ -1,4 +1,5 @@
 import { DATE_ONLY_PATTERN, localDateBound } from '../../../shared/local-date-bound.js';
+import { substringTerms, UNSEGMENTED_SCRIPT } from '../../../shared/search-terms.js';
 import { viewerRecordIdText } from '../../../shared/viewer-record-id.js';
 import { MEMORY_SEARCH_MATCHES, MEMORY_SEARCH_TOOL_ERROR_PARAM, type MemorySearchMatch } from '../../memory-search-contract';
 import { isMeaningSearchCoverage } from '../../meaning-search-state';
@@ -94,18 +95,44 @@ export async function fetchMemorySearchPage(url: string, offset: number, limit: 
   };
 }
 
-function matchPattern(query: string): RegExp | undefined {
+function queryTerms(query: string, includeRuns = false): string[] {
+  // Match both Unicode spellings in the original text so excerpt offsets and highlighted slices stay intact.
+  const terms = query.trim().split(/\s+/u).filter(Boolean);
+  // The worker can match 部署+配置 or SQLite索引 across separate words.
+  if (includeRuns && UNSEGMENTED_SCRIPT.test(query)) terms.push(...substringTerms(query));
+  const spellings = terms.flatMap(term => [term, term.normalize('NFC'), term.normalize('NFD')]);
+  return [...new Set(spellings)].sort((a, b) => b.length - a.length);
+}
+
+function escapeRegExp(term: string): string {
+  return term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchPattern(query: string, includeRuns = false): RegExp | undefined {
   const id = viewerRecordIdText(query);
   if (id !== undefined) return new RegExp(`#${id}(?![0-9])`, 'gu');
-  const terms = [...new Set(query.trim().split(/\s+/u).filter(Boolean))].sort((a, b) => b.length - a.length);
-  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const escaped = queryTerms(query, includeRuns).map(escapeRegExp);
   return escaped.length ? new RegExp(escaped.join('|'), 'giu') : undefined;
+}
+
+/** Use the Files section's forward-slash spelling when it matches more query terms than the stored Windows path. */
+function excerptFiles(raw: string | null, query: string): string[] {
+  const paths = parseStoredStringList(raw);
+  if (viewerRecordIdText(query) !== undefined || !paths.some(path => path.includes('\\'))) return paths;
+  const termPatterns = queryTerms(query).map(term => new RegExp(escapeRegExp(term), 'iu'));
+  if (!termPatterns.length) return paths;
+  const matchCount = (text: string) => termPatterns.filter(term => term.test(text)).length;
+  return paths.map(path => {
+    if (!path.includes('\\')) return path;
+    const forward = path.replaceAll('\\', '/');
+    return matchCount(forward) > matchCount(path) ? forward : path;
+  });
 }
 
 export function highlightMatches(text: string, query: string): { text: string; match: boolean }[] {
   const parts = [];
   let cursor = 0;
-  const pattern = matchPattern(query);
+  const pattern = matchPattern(query, true);
   if (!pattern) return [{ text, match: false }];
   for (const match of text.matchAll(pattern)) {
     if (cursor < match.index) parts.push({ text: text.slice(cursor, match.index), match: false });
@@ -119,19 +146,21 @@ export function highlightMatches(text: string, query: string): { text: string; m
 export function searchExcerpt(item: FeedItem, query: string): string {
   const sources = item.itemType === 'observation'
     ? [item.subtitle, item.narrative, item.text, ...parseStoredStringList(item.facts), ...parseStoredStringList(item.concepts),
-      ...parseStoredStringList(item.files_read), ...parseStoredStringList(item.files_modified)]
+      ...excerptFiles(item.files_read, query), ...excerptFiles(item.files_modified, query)]
     : item.itemType === 'summary'
       ? [item.learned, item.completed, item.investigated, item.next_steps, item.notes]
       : [item.prompt_text];
   const texts = sources.flatMap(text => typeof text === 'string' && text.trim() ? [text.trim().replace(/\s+/gu, ' ')] : []);
-  const pattern = matchPattern(query);
-  let matched: RegExpExecArray | null = null;
-  if (pattern) {
+  const firstMatch = (pattern?: RegExp) => {
+    if (!pattern) return;
     for (const candidate of texts) {
-      matched = pattern.exec(candidate);
-      if (matched) break;
+      const match = pattern.exec(candidate);
+      if (match) return match;
     }
-  }
+  };
+  // A complete path in a later field outranks a single run in an earlier one.
+  const matched = firstMatch(matchPattern(query))
+    ?? (UNSEGMENTED_SCRIPT.test(query) ? firstMatch(matchPattern(query, true)) : undefined);
   const text = matched?.input ?? texts[0] ?? '';
   const excerptLength = 190;
   // A code point takes at most two UTF-16 units. Keep one spare on each side

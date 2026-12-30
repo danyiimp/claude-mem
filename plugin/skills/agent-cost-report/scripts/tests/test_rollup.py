@@ -11,7 +11,7 @@ from contextlib import closing
 
 import _paths
 import _db
-from acr import costs, evidence, labels, period, rollup
+from acr import evidence, labels, period, render, rollup
 from acr.period import PT
 
 PRICES = json.load(open(os.path.join(_paths.FIXTURES, "prices_sample.json")))
@@ -193,6 +193,33 @@ class Rollup(Fixture):
         self.assertAlmostEqual(r["unmatched_transcripts"]["usd"], round(fable_usd(100, 10), 2))
         self.assertEqual(r["totals"]["tokens"]["input"], 1000 + 1000 + CS4["inp"] + 100)
 
+    def test_unmatched_subtotal_rounds_once_across_sessions(self):
+        for inp in (350, 550):  # $0.004 or $0.006 per unmatched session
+            with self.subTest(inp=inp):
+                rows = [row("cs1", ms(0, 9)), row("orphan-1", ms(0, 10), inp=inp, out=10),
+                        row("orphan-2", ms(0, 11), inp=inp, out=10)]
+                r, _, _ = self.build(rows=rows)
+                um = r["unmatched_transcripts"]
+                self.assertEqual([s["usd"] for s in um["sessions"]], [round(fable_usd(inp, 10), 2)] * 2)
+                self.assertEqual(um["usd"], 0.01)
+
+    def test_charts_include_subcent_sessions(self):
+        for inp in (350, 550):
+            with self.subTest(inp=inp):
+                rows = [row("orphan-1", ms(0, 10), inp=inp, out=10), row("orphan-2", ms(0, 11), inp=inp, out=10)]
+                r, _, _ = self.build(rows=rows)
+                page = render.page(r)
+                self.assertIn('<b>Investigation</b> $0.01', page)
+                self.assertIn('class="dnum">$0.01</text>', page)
+                self.assertRegex(page, r'class="ctop"[^>]*>\$0\.01</text>')
+
+    def test_total_estimate_rounds_after_adding_extrapolated_costs(self):
+        rows = [row("cs1", ms(0, 9), inp=350, out=10), row("orphan", ms(0, 10), inp=250, out=10)]
+        r, _, _ = self.build(rows=rows)
+        # $0.007 from transcripts and $0.007 extrapolated from 21,000 observer tokens.
+        self.assertEqual(r["spend"]["total_estimate_usd"], 0.01)
+        self.assertIn('class="dnum">$0.01</text>', render.page(r))
+
     def _add_session_started_before_window(self, with_evidence=True):
         import sqlite3
         with closing(sqlite3.connect(self.dbp)) as db:
@@ -224,6 +251,26 @@ class Rollup(Fixture):
         self._add_session_started_before_window(with_evidence=False)
         r, _, _ = self.build()
         self.assertNotIn("m5", {x["session_ids"][0] for x in r["line_items"]})
+
+    def test_hours_only_count_session_events_inside_the_window(self):
+        import sqlite3
+        minute, end = 60_000, W.end_epoch_ms
+        with closing(sqlite3.connect(self.dbp)) as db:
+            _db.add_session(db, "first", "m5", "edge", S - 6 * minute, completed_ms=S + 6 * minute)
+            _db.add_prompt(db, "first", 1, "resume", S)
+            _db.add_session(db, "last", "m6", "edge", end - 12 * minute, completed_ms=end)
+            _db.add_prompt(db, "last", 1, "finish", end - 6 * minute)
+            db.commit()
+
+        report, _, _ = self.build(rows=[])
+        minutes = [li["active_minutes"] for li in report["line_items"] if li["project"] == "edge"]
+        self.assertEqual(minutes, [6, 6])
+        project = evidence.Scope("project", S=S, E=end, project="edge")
+        report, _, _ = self.build(rows=[], scope=project)
+        self.assertEqual(report["totals"]["agent_hours"], 0.2)
+        self.assertEqual(report["totals"]["wall_clock_hours"], 0.2)
+        report, _, _ = self.build(rows=[], scope=evidence.Scope("session", session="first"))
+        self.assertEqual(report["line_items"][0]["active_minutes"], 12)
 
     def test_devices_labeled_never_uuid(self):
         r, ev, review = self.build()

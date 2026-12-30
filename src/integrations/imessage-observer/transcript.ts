@@ -4,7 +4,7 @@
  * a phone number nobody named is shortened to its last four digits so a full
  * number never lands in memory by accident.
  */
-import { stripMemoryTags } from '../../utils/tag-stripping.js';
+import { stripMemoryTags, TAG_NAMES } from '../../utils/tag-stripping.js';
 import type { ChatInfo } from './types.js';
 import type { WindowEntry } from './batcher.js';
 
@@ -48,18 +48,19 @@ function rawPersonLabel(address: string | undefined, book: PeopleBook): string {
 }
 
 /** The tag names Claude-Mem treats as memory controls (see src/utils/tag-stripping.ts). */
-const MEMORY_TAG = /<(\/?)(private|claude-mem-context|system[_-]instruction|persisted-output|system-reminder)\b/gi;
+const MEMORY_TAG = new RegExp(`<(\\/?)(${TAG_NAMES.join('|')})\\b`, 'gi');
 
 /**
  * One person's text, made safe to join with everyone else's. A <private>
- * block inside the message is removed here. A memory tag left open or closed
- * on its own is turned into plain text, so one member cannot open a tag in
- * their message and close it in a later one to hide what others said, or to
- * pass instructions to the note-taker.
+ * block inside the message is removed and configured secrets are redacted
+ * here before any truncation (tapback quotes, recap slices). A memory tag
+ * left open or closed on its own is turned into plain text, so one member
+ * cannot open a tag in their message and close it in a later one to hide
+ * what others said, or to pass instructions to the note-taker.
  */
 export function cleanMessageText(text: string): string {
-  if (!text.includes('<')) return text;
-  return stripMemoryTags(text).replace(MEMORY_TAG, '‹$1$2');
+  const cleaned = stripMemoryTags(text);
+  return cleaned.includes('<') ? cleaned.replace(MEMORY_TAG, '‹$1$2') : cleaned;
 }
 
 /** Local wall-clock time with its UTC offset, e.g. 2026-11-24 15:04 -08:00. */

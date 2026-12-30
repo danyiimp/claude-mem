@@ -3,6 +3,7 @@ import { readFileSync, existsSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { homedir, hostname } from 'os';
 import { HOOK_TIMEOUTS, defaultSessionInitRequestTimeoutMs, getTimeout } from './hook-constants.js';
+import { defaultLiveObserverHandoffTimeoutMs } from './live-observer-handoff.js';
 import { parseEnv } from 'util';
 import { DEFAULT_API_AGENT_LIMITS } from './api-agent-limits.js';
 import { parseJsonWithBom, stripUtf8Bom, writeJsonFileAtomic } from './atomic-json.js';
@@ -152,9 +153,10 @@ export const DEFAULT_LLM_TIMEOUT_MS = 180_000;
 
 /**
  * A shipped default that changed after installs had seeded the old one: two
- * per-request deadlines (below), the image capture switch and the observer
- * generation budget. Every settings.json seeded while 30000 was the default
- * holds it on disk, and persisted values win over DEFAULTS, so a raise could
+ * per-request deadlines (below), the image capture switch, the observer
+ * generation budget and the Windows hook handoff timeout. Every settings.json
+ * seeded while 30000 was the default holds it on disk, and persisted values
+ * win over DEFAULTS, so a raise could
  * never reach those installs. The move rewrites the exact string the seeders
  * wrote; any other value, including a hand-written number, is a deliberate
  * choice and is left untouched.
@@ -172,7 +174,8 @@ interface ChangedShippedDefault {
     | 'CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS'
     | 'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED'
     | 'CLAUDE_MEM_OBSERVER_MAX_CONVERSATION_CHARS'
-    | 'CLAUDE_MEM_REDACT_ENABLED';
+    | 'CLAUDE_MEM_REDACT_ENABLED'
+    | 'CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS';
   /** The exact string the seeders wrote while it was the default. */
   legacy: string;
   /** Names this key's marker, so each move gets its own one chance. */
@@ -212,6 +215,9 @@ const CHANGED_SHIPPED_DEFAULTS: readonly ChangedShippedDefault[] = [
   // read-only load or a failed rewrite keeps the saved 'false', so the file
   // always says what the worker does.
   { key: 'CLAUDE_MEM_REDACT_ENABLED', legacy: 'false', markerTag: 'redaction-default-on-v1', unit: '', applyOnlyWhenSaved: true },
+  // Seeded '250' until Windows hook start-up needed the longer default. POSIX
+  // keeps 250, so the loop skips this entry where the default did not change.
+  { key: 'CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS', legacy: '250', markerTag: 'hook-handoff-timeout-windows-v1', unit: 'ms', applyOnlyWhenSaved: false },
 ];
 
 // Present ⇔ this settings file has had its one chance at the move for that key.
@@ -436,6 +442,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_RULES_INJECT_MODE: string;
   CLAUDE_MEM_RULES_STATIC_MAX_CHARS: string;
   CLAUDE_MEM_TOP_OF_MIND: string;
+  CLAUDE_MEM_TOP_OF_MIND_LAYER3: string;
   CLAUDE_MEM_TIER_ROUTING_ENABLED: string;
   CLAUDE_MEM_TIER_SIMPLE_MODEL: string;
   CLAUDE_MEM_TIER_SUMMARY_MODEL: string;
@@ -578,6 +585,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_GBRAIN_ENABLED: string;
   CLAUDE_MEM_GBRAIN_BIN: string;
   CLAUDE_MEM_GBRAIN_SLUG_PREFIX: string;
+  CLAUDE_MEM_PERSONAL_AI_DIR: string;
   CLAUDE_MEM_GROK_BOT_INJECT_ENABLED: string;
   CLAUDE_MEM_GROK_BOT_INJECT_AGENT_IDS: string;
   CLAUDE_MEM_GROK_BOT_INJECT_TIER: string;
@@ -688,7 +696,7 @@ export class SettingsDefaultsManager {
                                 // https://37700.host.<user>.<domain>). Empty => localhost.
     CLAUDE_MEM_API_TIMEOUT_MS: String(getTimeout(HOOK_TIMEOUTS.API_REQUEST)),
     CLAUDE_MEM_SESSION_INIT_TIMEOUT_MS: String(defaultSessionInitRequestTimeoutMs()),  // 10s; 7s on Windows, whose hook start-up the budget never sees
-    CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS: '250',
+    CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS: String(defaultLiveObserverHandoffTimeoutMs()),
     // Worker idle exit (opt-in; minimum 60): after this many seconds with no
     // session activity, no queued work, no open or recent requests and no AI
     // interaction, the worker shuts itself down through the graceful stop
@@ -858,7 +866,8 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES: '',
     CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_CONCEPTS: '',
     CLAUDE_MEM_RULES_INJECT_MODE: 'file',            // 'file' = saved rules only in MY-RULES.md; 'smart' = also sent at session start and with matching prompts (rules-inject-mode.ts)
-    CLAUDE_MEM_TOP_OF_MIND: 'true',                  // Each prompt: one model call checks the marked rules and tools (top of mind) against it; 'false' = no hook step, no call. Nothing marked = no call either way
+    CLAUDE_MEM_TOP_OF_MIND: 'true',                  // Each prompt: one model call checks the how-to graph and the marked rules and tools (top of mind) against it; 'false' = no hook step, no call. Nothing marked = no call either way
+    CLAUDE_MEM_TOP_OF_MIND_LAYER3: 'true',           // After a turn with a miss (its prompt, an agent's own top_of_mind call or an agent's empty memory search asked for a job no how-to node covers): the memory observer re-observes the turn and earlier archived turns through its own queue, and its observation is saved as a how-to node. 'false' = never
     CLAUDE_MEM_RULES_STATIC_MAX_CHARS: '',           // 'smart' only: the person's own cap on the session-start rules. Empty = only the 10,000-character block limit
     CLAUDE_MEM_TIER_ROUTING_ENABLED: 'true',         // Route observations to models by complexity
     CLAUDE_MEM_TIER_SIMPLE_MODEL: 'haiku', // Portable tier alias — works across Direct API, Bedrock, Vertex, Azure (see #1463)
@@ -1003,6 +1012,10 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_GBRAIN_ENABLED: 'false',
     CLAUDE_MEM_GBRAIN_BIN: 'gbrain',
     CLAUDE_MEM_GBRAIN_SLUG_PREFIX: 'claude-mem',
+    // The owner's personal AI folder (src/services/personal-ai/folder.ts).
+    // Empty means ~/personal-ai. File/env only: it decides where files about
+    // the owner's life are written and read.
+    CLAUDE_MEM_PERSONAL_AI_DIR: '',
     // Live Grok Bot Memory INDEX. Worker writes zz-claude-mem-inject.md as
     // observations land. Default on; no-op when no Grok Bot seats exist.
     CLAUDE_MEM_GROK_BOT_INJECT_ENABLED: 'true',
@@ -1338,6 +1351,8 @@ export class SettingsDefaultsManager {
 
       for (const raised of CHANGED_SHIPPED_DEFAULTS) {
         if (existsSync(migrationMarkerPath(settingsPath, raised.markerTag))) continue;
+        // A default that did not change on this platform has nothing to move.
+        if (this.DEFAULTS[raised.key] === raised.legacy) continue;
         if (flatSettings[raised.key] !== raised.legacy) {
           if (!options.readOnly) markSettingsMigrationDone(settingsPath, raised.markerTag);
           continue;

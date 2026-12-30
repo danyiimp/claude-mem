@@ -64,6 +64,41 @@ const IMPERATIVE_OPENING = /^(?:please\s+)?([a-z]{3,})\s+(?:the|this|that|these|
 const NOT_A_VERB = /^(?:the|and|for|with|from|now|then|just|not|about|after|before|into|onto|over|under|like|also|here|there|when|where|what|which|who|why|how|but|yet|all|any|some|its|our|your|this|that|these|those|they|she|his|her|one|two|three)$/i;
 const ENGLISH_WORDS = /\b(?:the|a|an|this|that|it|is|are|to|of|and|for|with|in|on|my|me|you|we|please|just|all|so|now|then|from|be|not)\b/i;
 
+const CLAUSE_BREAK = /(?<=[.!?])(?<!\b(?:e\.g|i\.e|vs|cf|St|Dr|Mrs?|Ms)\.)\s|(?<=[。！？])(?![。！？"'\p{Final_Punctuation}\p{Close_Punctuation}]|$)|;\s/gu;
+
+function firstPlainClause(line) {
+  if (line.includes('](')) line = line.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  if (line.includes('**')) line = line.replace(/\*\*([^*]+)\*\*/g, '$1');
+  const text = line.replace(/^#{1,6}\s*/, '').replace(/^(?:[-*+]|\d+[.)])\s+/, '').replace(/\s+/g, ' ').trim();
+  const end = text.search(CLAUSE_BREAK);
+  return end < 0 ? text : text.slice(0, end);
+}
+
+// Hide matched code spans from both Markdown cleanup and sentence splitting.
+function firstClauseFromLine(line) {
+  if (!line.includes('`')) return firstPlainClause(line);
+  const runs = [...line.matchAll(/`+/g)], literals = [];
+  const keep = text => `\0${literals.push(text) - 1}\0`;
+  // Save literal NULs too, so the ask itself cannot look like a slot.
+  const prose = text => text.includes('\0') ? text.replace(/\0/g, keep) : text;
+  const hasLinks = line.includes('](');
+  let masked = '', at = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const start = runs[i].index, len = runs[i][0].length;
+    // A backtick in a link destination cannot open a code span in the following text.
+    const target = hasLinks ? line.lastIndexOf('](', start) : -1;
+    if (target >= at && line.indexOf(')', target) > start && line.lastIndexOf('[', target) >= 0) continue;
+    let close = i + 1;
+    while (close < runs.length && runs[close][0].length !== len) close++;
+    if (close === runs.length) continue;
+    masked += prose(line.slice(at, start)) + keep(line.slice(start + len, runs[close].index).trim());
+    at = runs[close].index + len;
+    i = close;
+  }
+  return firstPlainClause(masked + prose(line.slice(at)))
+    .replace(/\0(\d+)\0/g, (_, index) => literals[index]).replace(/\s+/g, ' ').trim();
+}
+
 export function humanRequestTitle(original) {
   const text = requestText(typeof original === 'string' ? original : original?.text);
   if (!text) return '';
@@ -74,12 +109,7 @@ export function humanRequestTitle(original) {
   const lines = outsideCode.length ? outsideCode : wordLines(text);
   const first = goal?.[1] ?? lines[0] ?? '';
   const nextQuotedLine = /\bcalled\s*$/i.test(first) && /^["“'‘]/.test(lines[1] ?? '') ? ` ${lines[1]}` : '';
-  const line = `${first}${nextQuotedLine}`
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/^#{1,6}\s*/, '').replace(/^(?:[-*+]|\d+[.)])\s+/, '').replace(/\s+/g, ' ').trim();
-  const clause = line.split(/(?<=[.!?])(?<!\b(?:e\.g|i\.e|vs|cf|St|Dr|Mrs?|Ms)\.)\s|;\s/)[0];
+  const clause = firstClauseFromLine(`${first}${nextQuotedLine}`);
   if (clause.length <= 100) return clause;
   const cut = retainTextHeadTail(clause, 99, 0).head, boundary = cut.lastIndexOf(' ');
   return `${cut.slice(0, boundary > 60 ? boundary : 99).trimEnd()}…`;

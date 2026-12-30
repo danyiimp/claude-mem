@@ -6,10 +6,13 @@ import { Database } from 'bun:sqlite';
 import { setImmediate } from 'node:timers/promises';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../../src/shared/SettingsDefaultsManager.js';
 import { SessionStore } from '../../../src/services/sqlite/SessionStore.js';
+import { loadContextConfig } from '../../../src/services/context/ContextConfigLoader.js';
+import { queryObservationsMulti } from '../../../src/services/context/ObservationCompiler.js';
 import { readArchivedTurn, searchArchivedEvents } from '../../../src/services/sqlite/transcript-archive.js';
 import { keepTurnTranscript } from '../../../src/services/worker/transcript-capture.js';
 import { getTranscriptText, saveTranscriptText } from '../../../src/services/sqlite/transcript-segments.js';
-import { ingestSummarize, setIngestContext } from '../../../src/services/worker/http/shared.js';
+import { ingestSummarize, requireIngestContext, setIngestContext } from '../../../src/services/worker/http/shared.js';
+import { getProjectContext } from '../../../src/utils/project-name.js';
 import { resetConversationObservationState } from '../../../src/services/worker/conversation-observation.js';
 import { logger } from '../../../src/utils/logger.js';
 import { ModeManager } from '../../../src/services/domain/ModeManager.js';
@@ -69,6 +72,63 @@ describe('summary ingest feeds Layer 3 and TITANS', () => {
     expect(outcome.status).toBe('accepted');
     expect(getTranscriptText(store.db, sessionDbId, 1, 'assistant')).toBe('Released and tagged.');
     expect(observer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a correction off main while the Stop commit is unmerged', async () => {
+    const prompt = 'No, orders use v2 on this branch.';
+    store.saveUserPrompt(CONTENT, 1, prompt, sessionDbId);
+    saveTranscriptText(store.db, { sessionDbId, promptNumber: 1, role: 'user', text: prompt });
+    observer.mockResolvedValue({ text: `<observation>
+      <type>correction</type><title>Orders use v2</title>
+      <concepts><concept>gotcha</concept></concepts>
+    </observation>` });
+
+    const commitSha = 'a'.repeat(40);
+    await summarize({ branch: 'feature/orders', commitSha, lastAssistantMessage: 'I will use v2 here.' });
+    await setImmediate();
+
+    const config = loadContextConfig();
+    expect(queryObservationsMulti(store, ['layer3-project'], config, 'claude')).toMatchObject([
+      { type: 'correction', title: 'Orders use v2' },
+    ]);
+    expect(queryObservationsMulti(store, ['layer3-project'], config, 'claude', {
+      repoRoot: '/repo', branch: 'main', headSha: 'b'.repeat(40), hiddenCommitShas: [commitSha],
+    })).toEqual([]);
+    expect(store.db.query('SELECT branch, commit_sha FROM observations').get())
+      .toEqual({ branch: 'feature/orders', commit_sha: commitSha });
+  });
+
+  it.each(['live', 'spooled'])('keeps a Codex correction in the project that sent the %s Stop', async kind => {
+    const prompt = 'No, use the staging endpoint here.';
+    const sid = store.createSDKSession('moved', 'original', prompt, undefined, 'codex');
+    store.updateMemorySessionId(sid, 'mem-moved');
+    store.saveUserPrompt('moved', 1, prompt, sid);
+    saveTranscriptText(store.db, { sessionDbId: sid, promptNumber: 1, role: 'user', text: prompt });
+    observer.mockResolvedValue({ text: `<observation>
+      <type>correction</type><title>Use staging</title>
+      <concepts><concept>gotcha</concept></concepts>
+    </observation>` });
+
+    // The checkout name can end in a space. Only a blank cwd is absent.
+    const cwd = kind === 'spooled' ? '/workspace/resumed ' : undefined;
+    const project = cwd ? getProjectContext(cwd).primary : 'resumed';
+    const active = { project: cwd ? 'next' : project };
+    const deps = requireIngestContext();
+    await ingestSummarize({
+      contentSessionId: 'moved', platformSource: 'codex', cwd, lastAssistantMessage: 'I will use staging.',
+    }, {
+      ...deps,
+      sessionManager: { ...deps.sessionManager, getSession: () => active } as any,
+      ensureGeneratorRunning: async () => { active.project = 'next'; },
+    });
+    await setImmediate();
+
+    expect(observer).toHaveBeenCalledTimes(1);
+    expect(observer.mock.calls[0][0]).toMatchObject({ project });
+    expect(store.db.query('SELECT project FROM observations').all()).toEqual([{ project }]);
+    const config = loadContextConfig();
+    expect(queryObservationsMulti(store, [project], config, 'codex')).toMatchObject([{ title: 'Use staging' }]);
+    expect(queryObservationsMulti(store, ['original', 'next'], config, 'codex')).toEqual([]);
   });
 
   it("asks the conversation observer with the session's own mode", async () => {

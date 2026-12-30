@@ -10,7 +10,9 @@
  * through here before the write guard sees the effective fields.
  */
 import type { WorkStateEntry, WorkStateFields } from '../../sqlite/work-state.js';
-import { isClosedWorkStateStatus } from '../../work-view/work-state-status.mjs';
+import type { ProjectContext } from '../../../utils/project-name.js';
+import { closeByIdFields, isClosedWorkStateStatus } from '../../work-view/work-state-status.mjs';
+import { foldSqliteProjectKey } from '../../sqlite/project-read-keys.js';
 
 /** The field that targets an open task by its stable id instead of re-emitting its exact string. */
 export const WORK_STATE_CLOSE_TASK_ID_FIELD = 'close_task_id';
@@ -99,16 +101,7 @@ export function resolveWorkStateClose(entries: WorkStateEntry[], scopeProject: s
         reason: `${WORK_STATE_CLOSE_TASK_ID_FIELD} ${closeId} is ${quotedTaskName(targetName)}, but task was ${quotedTaskName(String(writtenTask))}. Pass one of them, not both.`,
       };
     }
-    return {
-      kind: 'ok',
-      fields: {
-        ...effective,
-        task: targetName,
-        // Closing is the point of the id; an explicit status still wins (it may update instead).
-        // A null status only clears the key, so it still defaults to done here.
-        ...(fields.status == null ? { status: 'done' } : {}),
-      },
-    };
+    return { kind: 'ok', fields: closeByIdFields(effective, targetName) };
   }
 
   const writtenTask = fields.task;
@@ -136,4 +129,20 @@ export function resolveWorkStateClose(entries: WorkStateEntry[], scopeProject: s
       + `Open items: ${candidates}${more}. Pass an id as ${WORK_STATE_CLOSE_TASK_ID_FIELD}, or copy the task string exactly. `
       + 'To record new finished work, write it with status "doing" first.',
   };
+}
+
+/**
+ * The project keys a write is saved under. A linked worktree reads its parent
+ * checkout's list with its own, but the parent reads only its own rows, so a
+ * close goes to each of the two that holds the item. Other updates, and new
+ * items, stay on the checkout's own key; so does everything a configured
+ * environment merely inherits.
+ */
+export function workStateWriteKeys(entries: WorkStateEntry[], checkout: Pick<ProjectContext, 'primary' | 'parent' | 'isWorktree'>, fields: WorkStateFields): string[] {
+  const { primary, parent, isWorktree } = checkout;
+  const task = String(fields.task ?? '');
+  if (!isWorktree || parent === null || task === '' || !isClosedWorkStateStatus(fields.status)) return [primary];
+  const holding = new Set(entries.filter(entry => String(entry.fields.task ?? '') === task).map(entry => foldSqliteProjectKey(entry.project)));
+  const keys = [...new Set([parent, primary])].filter(key => holding.has(foldSqliteProjectKey(key)));
+  return keys.length > 0 ? keys : [primary];
 }

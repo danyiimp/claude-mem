@@ -37,6 +37,7 @@ def init_git(repo, files):
         subprocess.run(
             ["git", *args], cwd=repo, env=env, check=True, stdout=subprocess.DEVNULL
         )
+    return env
 
 
 class CorpusTraceDecisionTests(unittest.TestCase):
@@ -64,6 +65,31 @@ class CorpusTraceDecisionTests(unittest.TestCase):
             p = patch.object(mod, "HOME", self.ri_home)
             p.start()
             self.addCleanup(p.stop)
+
+    def test_census_counts_a_conflicted_file_once(self):
+        repo = self.root / "work" / "conflict"
+        env = init_git(
+            repo, {"src/price.py": "price = 1\n", "test_price.py": "price = 2\n"}
+        )
+
+        def git(*args, check=True):
+            return subprocess.run(
+                ["git", *args], cwd=repo, env=env, check=check, capture_output=True
+            )
+
+        path = repo / "src/price.py"
+        git("checkout", "-b", "side")
+        path.write_text("price = 3\n", encoding="utf-8")
+        git("commit", "-am", "side")
+        git("checkout", "main")
+        path.write_text("price = 2\n", encoding="utf-8")
+        git("commit", "-am", "main")
+        expected = corpus.census_repo(repo)
+        self.assertEqual(expected["total_files"], 2)
+
+        self.assertEqual(git("merge", "side", check=False).returncode, 1)
+        self.assertEqual(len(git("ls-files", "-u").stdout.splitlines()), 3)
+        self.assertEqual(corpus.census_repo(repo), expected)
 
     def test_classification_stemming_and_census(self):
         self.assertEqual(corpus.classify_file("src/auth.ts"), ("code", None))
@@ -651,6 +677,64 @@ class CorpusTraceDecisionTests(unittest.TestCase):
                 indexer.scan(c, repo, fingerprints=True)
                 rows = Index(c, str(repo), query="buildWidget").rank("buildWidget")
             self.assertEqual(rows[0][0], "src/widget.ts")
+
+    def test_trace_uses_indexed_physical_line_boundaries(self):
+        cases = (
+            ("plain-lf", " ", "\n", True),
+            ("plain-crlf", " ", "\r\n", True),
+            ("plain-no-eof", " ", "\n", False),
+            ("unicode-lf", "\u2028", "\n", True),
+            ("unicode-crlf", "\u2028", "\r\n", False),
+            ("form-feed", "\f", "\n", True),
+        )
+        for name, separator, newline, final_newline in cases:
+            with self.subTest(name=name):
+                repo = self.root / "work" / name
+                path = "src/measure.py"
+                source_lines = [
+                    f"# pre{separator}amble",
+                    "",
+                    "def measure_gain():",
+                    f"    return 1  # cal{separator}ibration",
+                ]
+                source = newline.join(source_lines) + (newline if final_newline else "")
+                init_git(repo, {path: source})
+                with closing(indexer.db()) as c:
+                    indexer.scan(c, repo, fingerprints=True)
+                    result = graph_trace.trace(c, str(repo), "measure_gain")
+                    whole = graph_trace.trace(c, str(repo), path)
+                self.assertEqual(result["entry_points"][0]["line"], 3)
+                snippet = result["snippets"][0]
+                self.assertEqual((snippet["start_line"], snippet["end_line"]), (3, 4))
+                self.assertFalse(snippet["truncated"])
+                self.assertEqual(
+                    snippet["content"],
+                    "\n".join(f"{i:4d} | {line}" for i, line in enumerate(source_lines[2:], 3)),
+                )
+                all_lines = whole["snippets"][0]
+                self.assertEqual((all_lines["start_line"], all_lines["end_line"]), (1, 4))
+                self.assertFalse(all_lines["truncated"])
+                self.assertEqual(
+                    all_lines["content"],
+                    "\n".join(f"{i:4d} | {line}" for i, line in enumerate(source_lines, 1)),
+                )
+
+    def test_snippet_preserves_final_blank_line_without_phantom_eof_line(self):
+        target = self.root / "sample.py"
+        for source in (b"# line\n\n", b"# line\r\n\r\n"):
+            with self.subTest(source=source):
+                target.write_bytes(source)
+                body, truncated, lo, hi = graph_trace._read_numbered_snippet(
+                    self.root, target.name, 1, 35
+                )
+                self.assertEqual((lo, hi), (1, 2))
+                self.assertFalse(truncated)
+                self.assertEqual(body, "   1 | # line\n   2 | ")
+        target.write_bytes(b"")
+        self.assertEqual(
+            graph_trace._read_numbered_snippet(self.root, target.name, 1, 35),
+            (None, False, 1, 1),
+        )
 
     def test_long_declaration_snippet_is_explicitly_marked_truncated(self):
         repo = self.root / "work" / "long-fn"

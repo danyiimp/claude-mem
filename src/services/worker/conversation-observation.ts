@@ -31,12 +31,20 @@ export interface ConversationObserverInput {
   platformSource: string;
   promptNumber: number;
   prompt: string;
+  /**
+   * Who asks, when it is not TITANS: an applied history replay
+   * (history-import/observer-replay.ts) sends each of its requests through
+   * the same path. It names the request for the provider's usage records.
+   */
+  purpose?: 'history_replay';
 }
 
 export interface ConversationObserverReply {
   text: string;
   /** The model that answered, recorded on the stored rows when known. */
   model?: string;
+  /** The tokens the provider reported for this request, when it reported them. Never an estimate. */
+  usage?: { inputTokens?: number; outputTokens?: number };
 }
 
 /** Sends one conversation-observation request through the session's provider. */
@@ -62,6 +70,10 @@ export type ConversationObservationSkip =
 export interface ConversationTurn {
   sessionDbId: number;
   promptNumber: number;
+  /** The project that sent the Stop when the host can move between checkouts. */
+  captureProject?: string;
+  /** The same validated checkout as the summary, captured at Stop. */
+  gitHead?: { branch: string | null; commitSha: string } | null;
   /** The reply as the summary path cleaned it; the user's words come from the stored transcript. */
   assistantText: string | null | undefined;
 }
@@ -129,6 +141,7 @@ export async function observeConversationTurn(
   // Observations hang off the observer's own session id; a session whose
   // observer has not answered yet has none, and its first turn goes unobserved.
   if (!session.memory_session_id) return skip('no_memory_session');
+  const project = turn.captureProject ?? session.project;
 
   const assistantText = turn.assistantText?.trim() ?? '';
   const userText = getTranscriptText(deps.store.db, turn.sessionDbId, turn.promptNumber, 'user').trim();
@@ -156,7 +169,7 @@ export async function observeConversationTurn(
       reply = await deps.observer({
         sessionDbId: turn.sessionDbId,
         contentSessionId: session.content_session_id,
-        project: session.project,
+        project,
         platformSource: session.platform_source,
         promptNumber: turn.promptNumber,
         prompt,
@@ -174,11 +187,13 @@ export async function observeConversationTurn(
 
     const stored = deps.store.storeObservations(
       session.memory_session_id,
-      session.project,
+      project,
       observations.map(({ attachments: _attachments, ...observation }) => ({
         ...observation,
         agent_type: null,
         agent_id: null,
+        branch: turn.gitHead?.branch ?? null,
+        commit_sha: turn.gitHead?.commitSha ?? null,
       })),
       null,
       turn.promptNumber,
