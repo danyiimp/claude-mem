@@ -23,6 +23,7 @@ import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsMana
 import { isObserverCaptureEnabled } from '../../../../shared/observer-capture.js';
 import { USER_SETTINGS_PATH, ensureObserverSessionsDir } from '../../../../shared/paths.js';
 import { takeTeamAppAsks } from '../../../../shared/team-apps.js';
+import { takeAccessRequests } from '../../../teambrain/access-requests.js';
 import { teamBrainConnection } from '../../../../shared/teambrain.js';
 import { startGeneratorWithProvider } from '../../session/GeneratorRunner.js';
 import { SessionCompletionHandler } from '../../session/SessionCompletionHandler.js';
@@ -868,6 +869,7 @@ export class SessionRoutes extends BaseRouteHandler {
     projectMode: z.string().max(128).nullable().optional().catch(undefined),
     // The hook can show the person a line, so this is the moment to ask about a new app.
     canNotify: z.boolean().optional().catch(undefined),
+    canAddContext: z.boolean().optional().catch(undefined),
   }).passthrough();
 
   private static readonly observationsByClaudeIdSchema = z.object({
@@ -879,6 +881,7 @@ export class SessionRoutes extends BaseRouteHandler {
     tool_response: z.unknown().optional(),
     cwd: z.string().optional(),
     agentId: z.string().optional(),
+    turnProject: z.string().min(1).max(1024).optional().catch(undefined),
     agentType: z.string().optional(),
     platformSource: z.string().optional(),
     tool_use_id: z.string().optional(),
@@ -900,6 +903,7 @@ export class SessionRoutes extends BaseRouteHandler {
     observedModel: z.string().min(1).max(200).optional(),
     observedBilling: z.string().min(1).max(40).optional(),
     observerClaudeConfigDir: z.string().min(1).max(4096).nullable().optional(),
+    turnProject: z.string().min(1).max(1024).optional().catch(undefined),
     // The checkout, from hosts that cannot check exclusions themselves.
     cwd: z.string().optional(),
   }).passthrough();
@@ -941,6 +945,7 @@ export class SessionRoutes extends BaseRouteHandler {
       toolInput: tool_input,
       toolResponse: tool_response,
       cwd,
+      turnProject: req.body.turnProject,
       platformSource,
       telemetryPlatformSource: typeof req.body.telemetryPlatformSource === 'string'
         ? req.body.telemetryPlatformSource : SessionRoutes.rawPlatformSourceFromRequest(req) ?? 'unknown',
@@ -986,6 +991,7 @@ export class SessionRoutes extends BaseRouteHandler {
       observedBilling,
       observerClaudeConfigDir: SessionRoutes.observerClaudeConfigDirFromBody(req.body),
       cwd,
+      turnProject: req.body.turnProject,
       branch: req.body.branch,
       commitSha: req.body.commitSha,
     }, this.ingestDeps());
@@ -1062,6 +1068,8 @@ export class SessionRoutes extends BaseRouteHandler {
           reason: 'duplicate',
           ...(outcome.nativePromptId ? { nativePromptId: outcome.nativePromptId, nativePromptCurrent: outcome.nativePromptCurrent } : {}),
           contextInjected: outcome.contextInjected,
+          // A retry whose first answer was lost.
+          ...this.accessRequests(req, { project: req.body.project ?? '', promptNumber: outcome.promptNumber }),
         });
         return;
       case 'initialized':
@@ -1072,11 +1080,23 @@ export class SessionRoutes extends BaseRouteHandler {
           ...(outcome.nativePromptId ? { nativePromptId: outcome.nativePromptId, nativePromptCurrent: outcome.nativePromptCurrent } : {}),
           contextInjected: outcome.contextInjected,
           ...this.teamAppAsks(req.body.canNotify === true, outcome.project),
+          ...this.accessRequests(req, outcome),
           status: 'initialized',
         });
         return;
     }
   });
+
+  /** TeamBrain access requests for this install's person, when the caller can put them in the agent's context. */
+  private accessRequests(req: Request, outcome: { project: string; promptNumber: number }): { accessRequests?: string } {
+    if (req.body.canAddContext !== true || req.body.agentId) return {};
+    const accessRequests = takeAccessRequests(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH), {
+      contentSessionId: req.body.contentSessionId,
+      project: outcome.project,
+      promptNumber: outcome.promptNumber,
+    });
+    return accessRequests ? { accessRequests } : {};
+  }
 
   /** Connected apps first used in a folder this install shares with a TeamBrain, each returned once. */
   private teamAppAsks(canNotify: boolean, project: string): { teamAppAsks?: string[] } {

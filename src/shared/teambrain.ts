@@ -15,12 +15,16 @@
 
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { activeRule, savedRuleSchema, type SavedRule, type SourceRule } from './team-guardrails.js';
+import { folderCatalogSchema, type FolderCatalog } from './team-folder-catalog.js';
 import { paths } from './paths.js';
 import { readCappedBodyText, ResponseBodyTooLargeError } from './capped-error-body.js';
 import { MAX_SYNC_RESPONSE_BYTES } from '../services/sync/http-body.js';
 import { clipUtf16, relayedBlock, relayedLine } from './relayed-text.js';
 import type { SettingsDefaults } from './SettingsDefaultsManager.js';
+import { activitySchema, type ActivityMember, type TeamActivity } from './team-activity.js';
 import { logger } from '../utils/logger.js';
+import type { AccessAsk, AccessRequest, AccessRequestAnswer } from './access-requests.js';
 
 /** The server caps the brief at this many characters; the client holds it to that many UTF-16 units, the unit the context budget counts. */
 export const TEAM_BRIEF_MAX_CHARS = 2_500;
@@ -159,6 +163,11 @@ export interface TeamBrainSearch {
 }
 
 export interface TeamBrainMembership extends TeamBrainTeamRef {
+  /** Undefined means the server cannot attest to member rules. Null means no choice yet. */
+  guardrails?: SavedRule | null;
+  folderCatalog?: FolderCatalog;
+  /** Status supplied labels and IDs without all matching rules. Do not overwrite them. */
+  folderCatalogReadOnly?: true;
   role: string;
   broadcasting: boolean;
   /** null shares every project, including ones started later. */
@@ -248,7 +257,8 @@ function errorDetail(error: Error): string {
   return detail ? ` (${detail})` : '';
 }
 
-const BACKFILL_PATH = '/api/teambrain/cli/backfill';
+// A separate route prevents an older server silently ignoring the revision.
+const BACKFILL_PATH = '/api/teambrain/cli/guardrails/backfill';
 
 function httpFailure(host: string, path: string, status: number, body: unknown): TeamBrainFailure {
   const error = isJsonObject(body) && typeof body.error === 'string' ? body.error : '';
@@ -286,7 +296,60 @@ function parseJsonBody(raw: string, context: { host: string; status: number }): 
 }
 
 /**
- * One authenticated request to the TeamBrain API. The timer covers the body
+ * A stalled connection can outlast the entire SessionStart budget. Give a stalled
+ * read one more chance after 70% of the wait, without discarding a slow but
+ * healthy first response. Both requests and the winning body share one deadline.
+ * Only these read-only endpoints qualify, including search despite its POST.
+ */
+async function fetchTeamBrainResponse(
+  url: URL, init: RequestInit, deadline: AbortSignal, timeoutMs: number,
+): Promise<Response> {
+  const read = init.method === 'GET'
+    ? url.pathname === '/api/teambrain/brief' || url.pathname === '/api/teambrain/cli/status'
+    : init.method === 'POST' && url.pathname === '/api/teambrain/search';
+  if (!read) return fetch(url, { ...init, signal: deadline });
+
+  const attempt = () => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([deadline, controller.signal]);
+    const result = fetch(url, { ...init, signal }).then(
+      response => ({ controller, response }),
+      (error: unknown) => ({ controller, error }),
+    );
+    return { controller, result };
+  };
+  const first = attempt();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), timeoutMs * 0.7);
+  });
+  const early = await Promise.race([first.result, slow]);
+  clearTimeout(timer);
+  const transient = (response: Response) =>
+    [500, 502, 503, 504].includes(response.status) && !response.headers.has('retry-after');
+  if (early) {
+    if ('error' in early) throw early.error;
+    if (!transient(early.response) || deadline.aborted) return early.response;
+    first.controller.abort();
+    return fetch(url, { ...init, signal: deadline });
+  }
+
+  deadline.throwIfAborted();
+  const second = attempt();
+  const winner = await Promise.race([first.result, second.result]);
+  const other = winner.controller === first.controller ? second : first;
+  if ('response' in winner && !transient(winner.response)) {
+    other.controller.abort();
+    return winner.response;
+  }
+  winner.controller.abort();
+  const remaining = await other.result;
+  if ('error' in remaining) throw remaining.error;
+  return remaining.response;
+}
+
+/**
+ * An authenticated call to the TeamBrain API. The timer covers the body
  * too, so a server that stalls mid-answer is a timeout, not a hang. Redirects
  * are not followed: the bearer token goes to the configured host only.
  */
@@ -316,7 +379,6 @@ async function callTeamBrain(
     },
     ...(request.body ? { body: JSON.stringify(request.body) } : {}),
     redirect: 'manual',
-    signal: controller.signal,
   };
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let status: number | null = null;
@@ -324,7 +386,7 @@ async function callTeamBrain(
   let headers: Headers;
   let raw: string;
   try {
-    const response = await fetch(url, init);
+    const response = await fetchTeamBrainResponse(url, init, controller.signal, timeoutMs);
     ({ status, ok, headers } = response);
     raw = await readCappedBodyText(response, MAX_TEAM_BRAIN_RESPONSE_BYTES);
   } catch (error: unknown) {
@@ -473,6 +535,20 @@ export async function searchTeamBrain(
 function parseMembership(value: unknown): TeamBrainMembership | null {
   const team = parseTeamBrainTeamRef(value);
   if (!team || !isJsonObject(value)) return null;
+  // Some hosts list folder IDs and labels without matching phrases. Keep the
+  // directory usable for enrollment, but never infer rules or save over them.
+  let raw = value.folder_catalog;
+  let partial = false;
+  if (isJsonObject(raw) && Array.isArray(raw.folders)) {
+    partial = raw.folders.some(f => isJsonObject(f) && !Object.hasOwn(f, 'terms'));
+    if (partial) raw = { ...raw, folders: raw.folders.map(f => isJsonObject(f) ? { terms: [], ...f } : f) };
+  }
+  const guardrails = savedRuleSchema.nullable().safeParse(value.guardrails);
+  const catalog = folderCatalogSchema.nullish().safeParse(raw);
+  const folderCatalog = catalog.success ? catalog.data ?? undefined : undefined;
+  if (!catalog.success) {
+    logger.debug('HTTP', 'Ignoring unreadable TeamBrain folder_catalog in status response', { teamId: team.id });
+  }
   const projects = Array.isArray(value.projects)
     ? value.projects.filter((project): project is string => typeof project === 'string' && project.trim() !== '')
     : null;
@@ -481,6 +557,9 @@ function parseMembership(value: unknown): TeamBrainMembership | null {
   return {
     ...team,
     role: relayedLine(typeof value.role === 'string' ? value.role : '') || 'member',
+    ...(guardrails.success ? { guardrails: guardrails.data } : {}),
+    ...(folderCatalog ? { folderCatalog } : {}),
+    ...(folderCatalog && partial ? { folderCatalogReadOnly: true as const } : {}),
     broadcasting: value.broadcasting === true,
     projects,
     seatsUsed: count(value.seats_used),
@@ -593,13 +672,14 @@ async function postExpectingOk(
 /** POST /api/teambrain/cli/membership: start, change or stop sharing projects with a team. */
 export function updateTeamBrainMembership(
   connection: TeamBrainConnection,
-  change: { teamId: string; broadcasting: boolean; projects: string[] | null },
+  change: { teamId: string; broadcasting: boolean; projects: string[] | null; followFolders?: boolean },
   timeoutMs: number,
 ): Promise<TeamBrainResult<null>> {
   return postExpectingOk(connection, '/api/teambrain/cli/membership', 'membership', {
     team_id: change.teamId,
     broadcasting: change.broadcasting,
     projects: change.projects,
+    ...(change.followFolders ? { follow_folders: true } : {}),
   }, timeoutMs);
 }
 
@@ -612,22 +692,47 @@ export function leaveTeamBrainTeam(
   return postExpectingOk(connection, '/api/teambrain/cli/leave', 'leave', { team_id: teamId }, timeoutMs);
 }
 
-/**
- * POST /api/teambrain/cli/backfill: copy a bounded window of observations the
- * member already shares into the team feed. The server re-checks consent at copy time.
- */
+export async function saveTeamGuardrails(
+  connection: TeamBrainConnection, teamId: string, current: SavedRule | null, rule: SourceRule, timeoutMs: number,
+): Promise<TeamBrainResult<SavedRule>> {
+  const revision = current?.revision ?? 0;
+  const result = await callTeamBrain(connection, {
+    method: 'POST', path: '/api/teambrain/cli/guardrails',
+    body: { team_id: teamId, expected_revision: revision, rule },
+  }, timeoutMs);
+  if (!result.ok) return result.status === 409
+    ? failure('refused', 'Another device changed your rule. Preview it again.', 409) : result;
+  const saved = savedRuleSchema.safeParse(result.value.guardrails);
+  if (!saved.success || result.value.team_id !== teamId || result.value.ok !== true
+    || saved.data.revision <= revision || JSON.stringify(saved.data.rule) !== JSON.stringify(rule)) {
+    return unexpected(result.host, 'guardrails');
+  }
+  return { ok: true, value: saved.data };
+}
+
+/** The CLI and MCP share this single guarded write. Never retry an ambiguous copy. */
 export async function backfillTeamBrain(
   connection: TeamBrainConnection,
-  change: { teamId: string; days: number },
+  change: { teamId: string; days: number; guardrails?: SavedRule | null },
   timeoutMs: number,
 ): Promise<TeamBrainResult<TeamBrainBackfill>> {
+  if (!Number.isInteger(change.days) || change.days < 1 || change.days > 90) {
+    return failure('refused', 'Choose a whole number of days from 1 to 90.');
+  }
+  if (!activeRule(change.guardrails)) {
+    return failure('refused', change.guardrails === undefined
+      ? 'The server did not confirm cross-device guardrails. No backfill was sent.'
+      : 'Choose sources with team_guardrails before backfilling. No backfill was sent.');
+  }
+  const revision = change.guardrails.revision;
   const result = await callTeamBrain(connection, {
-    method: 'POST',
-    path: BACKFILL_PATH,
-    body: { team_id: change.teamId, days: change.days },
+    method: 'POST', path: BACKFILL_PATH,
+    body: { team_id: change.teamId, days: change.days, expected_revision: revision },
   }, timeoutMs);
   if (!result.ok) return result;
-  if (result.value.ok !== true) return unexpected(result.host, 'backfill');
+  if (result.value.ok !== true || result.value.team_id !== change.teamId || result.value.applied_revision !== revision) {
+    return unexpected(result.host, 'guarded backfill');
+  }
 
   const runId = result.value.run_id;
   const copied = result.value.copied;
@@ -672,6 +777,54 @@ export function markTeamBrainDiscoveryNoticeShown(dataDir: string = paths.dataDi
   }
 }
 
+/** Older hosts can prove only what this reader sees on the latest page.
+ * Observation time is neither the sync time nor the delivery time. */
+export async function fetchTeamActivity(
+  connection: TeamBrainConnection,
+  teamId: string,
+  timeoutMs: number,
+  requireLegacyTeamHeader = false,
+): Promise<TeamBrainResult<TeamActivity>> {
+  const query = new URLSearchParams({ team_id: teamId });
+  const result = await callTeamBrain(connection, {
+    method: 'GET', path: `/api/teambrain/cli/activity?${query}`, teamId, requireTeamHeader: true,
+  }, timeoutMs);
+  if (result.ok) {
+    const report = activitySchema.safeParse(result.value);
+    if (!report.success || report.data.teamId !== teamId) return scopeMismatch();
+    // Privacy defense-in-depth: only members currently sharing expose Cloud Sync telemetry.
+    const members = report.data.members.map(m => (
+      m.sharing === true ? m : { ...m, syncEnabled: null, lastSyncAt: null }
+    ));
+    return { ok: true, value: { teamId: report.data.teamId, members, partial: false } };
+  }
+  if (result.status !== 404 || result.kind !== 'http_error') return result;
+  const page = await fetchTeamBrainMemories(connection, query, timeoutMs, requireLegacyTeamHeader);
+  if (!page.ok) return page;
+  const authors = new Map<string, ActivityMember>();
+  for (const row of page.value.memories as JsonObject[]) {
+    if (typeof row.authorId !== 'string') continue;
+    const memberId = row.authorId.trim().slice(0, 256);
+    if (!memberId) continue;
+    const rawName = teamProjectKey(row.project as string);
+    const name = rawName ? rawName.trim().slice(0, 256) : '';
+    if (!name) continue;
+    const displayName = (typeof row.author === 'string' && row.author.trim()
+      ? row.author.trim()
+      : memberId).slice(0, 256);
+    const member: ActivityMember = authors.get(memberId) ?? {
+      memberId, name: displayName, syncEnabled: null,
+      lastSyncAt: null, sharing: null, folders: [],
+    };
+    const folder = member.folders.find(f => f.name === name);
+    if (folder) folder.count++;
+    else member.folders.push({ name, count: 1, lastDeliveryAt: null });
+    authors.set(memberId, member);
+  }
+  const report = activitySchema.safeParse({ teamId, members: [...authors.values()] });
+  return report.success ? { ok: true, value: { ...report.data, partial: true } } : scopeMismatch();
+}
+
 /** Structured observation search and stable-ID detail, separate from the prose MCP tool. */
 export async function fetchTeamBrainMemories(
   connection: TeamBrainConnection, query: URLSearchParams, timeoutMs: number,
@@ -706,4 +859,65 @@ function isSharedMemoryPage(value: JsonObject): boolean {
       && typeof scope.author === 'string' && typeof scope.project === 'string')
     && Array.isArray(value.memories) && value.memories.every(isSharedMemory)
     && (value.next == null || typeof value.next === 'string');
+}
+
+export async function saveTeamFolders(
+  connection: TeamBrainConnection, teamId: string, catalog: FolderCatalog, timeoutMs: number,
+): Promise<TeamBrainResult<FolderCatalog>> {
+  const result = await callTeamBrain(connection, {
+    method: 'POST', path: '/api/teambrain/cli/folders', teamId, requireTeamHeader: true,
+    body: { team_id: teamId, catalog },
+  }, timeoutMs);
+  if (!result.ok) return result;
+  const saved = folderCatalogSchema.safeParse(result.value.catalog);
+  return saved.success && saved.data.revision === catalog.revision + 1
+    ? { ok: true, value: saved.data } : scopeMismatch();
+}
+
+const ACCESS_REQUESTS_PATH = '/api/teambrain/cli/requests';
+const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Hand one ask from an observed chat to TeamBrain, which picks whose agents get it. `forYou`: this member's own. */
+export async function raiseAccessRequest(
+  connection: TeamBrainConnection, ask: AccessAsk & { chat: string; askedAt: number }, timeoutMs: number,
+): Promise<TeamBrainResult<{ raised: boolean; forYou: boolean; reason: string | null }>> {
+  const result = await callTeamBrain(connection, {
+    method: 'POST', path: ACCESS_REQUESTS_PATH,
+    body: {
+      action: 'raise', asked_by: ask.askedBy, asked_of: ask.askedOf, for: ask.forWhom, thing: ask.thing, chat: ask.chat,
+      state: ask.state, asked_at: new Date(ask.askedAt).toISOString(), ...(connection.teamId ? { team_id: connection.teamId } : {}),
+    },
+  }, timeoutMs);
+  if (!result.ok) return result;
+  const { raised, for_you: forYou, reason } = result.value;
+  return { ok: true, value: { raised: raised === true, forYou: forYou === true, reason: typeof reason === 'string' ? relayedLine(reason) : null } };
+}
+
+/** The open requests this account can answer, newest first. */
+export async function fetchAccessRequests(connection: TeamBrainConnection, timeoutMs: number): Promise<TeamBrainResult<AccessRequest[]>> {
+  const result = await callTeamBrain(connection, { method: 'GET', path: ACCESS_REQUESTS_PATH }, timeoutMs);
+  if (!result.ok) return result;
+  if (!Array.isArray(result.value.requests)) return unexpected(result.host, 'access requests');
+  return {
+    ok: true,
+    value: result.value.requests.flatMap((row): AccessRequest[] => {
+      if (!isJsonObject(row) || typeof row.id !== 'string' || !REQUEST_ID.test(row.id)
+        || typeof row.asked_by !== 'string' || typeof row.for !== 'string' || typeof row.thing !== 'string') return [];
+      const raisedAt = Date.parse(String(row.raised_at));
+      return [{
+        id: row.id, askedBy: row.asked_by, forWhom: row.for, thing: row.thing,
+        chat: typeof row.chat === 'string' && row.chat.trim() ? row.chat : null,
+        project: typeof row.project === 'string' && row.project.trim() ? row.project : null,
+        raisedAt: Number.isFinite(raisedAt) ? raisedAt : 0,
+      }];
+    }),
+  };
+}
+
+/** Close one of this account's own requests with what the person decided. It gives no access. */
+export async function answerAccessRequest(
+  connection: TeamBrainConnection, id: string, state: AccessRequestAnswer, timeoutMs: number,
+): Promise<TeamBrainResult<true>> {
+  const result = await callTeamBrain(connection, { method: 'POST', path: ACCESS_REQUESTS_PATH, body: { action: 'answer', id, state } }, timeoutMs);
+  return result.ok ? { ok: true, value: true } : result;
 }
