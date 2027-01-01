@@ -139,6 +139,33 @@ function pathIncludes(path: string, text: string): boolean {
   return path.toLowerCase().includes(text) || foldCase(path).includes(foldCase(text));
 }
 
+// `*.ts` and `src/**/*.{ts,tsx}` in place of part of a path. As with a plain
+// filter, the pattern may start at any directory; it ends where the path ends.
+// Brackets stay literal: `app/[id]/*.tsx` names a folder.
+function globPattern(glob: string): RegExp {
+  let braces = 0;
+  const source = glob.replace(/^\.?\//, '').replace(/\*\*\/|\*\*|[*?{},]|[.+^$()|[\]\\]/g, token => {
+    if (token === '**/') return '(?:.*/)?';
+    if (token === '**') return '.*';
+    if (token === '*') return '[^/]*';
+    if (token === '?') return '[^/]';
+    if (token === '{' && ++braces) return '(?:';
+    if (token === '}' && braces) { braces--; return ')'; }
+    if (token === ',') return braces ? '|' : ',';
+    return `\\${token}`;
+  });
+  return new RegExp(`(?:^|/)${source}${')'.repeat(braces)}$`, 'u');
+}
+
+function globFilter(filePattern: string): (relPath: string) => boolean {
+  const glob = filePattern.toLowerCase().replaceAll('\\', '/');
+  const [stored, folded] = [globPattern(glob), globPattern(foldCase(glob))];
+  return relPath => {
+    const path = relPath.replaceAll('\\', '/');
+    return stored.test(path.toLowerCase()) || folded.test(foldCase(path));
+  };
+}
+
 export async function searchCodebase(
   rootDir: string,
   query: string,
@@ -146,6 +173,8 @@ export async function searchCodebase(
     maxResults?: number;
     includeImports?: boolean;
     filePattern?: string;
+    /** Search this one file, inside rootDir, instead of the whole directory. */
+    onlyFile?: string;
     /**
      * Skip tree-sitter symbol extraction entirely (#4758). With a
      * present-but-unloadable CLI, spawning it stalls on grammar build/query
@@ -171,11 +200,12 @@ export async function searchCodebase(
   // Retain paths for the whole walk, but keep only one bounded batch of source
   // text. Language groups preserve the native parser's existing tie order.
   const pathsByLanguage = new Map<string, string[]>();
+  const matchesGlob = options.filePattern?.includes("*") ? globFilter(options.filePattern) : undefined;
   const pattern = options.filePattern?.toLowerCase();
   const portablePattern = pattern?.replaceAll("\\", "/") ?? "";
-  for await (const filePath of walkDir(rootDir, rootDir, 20)) {
+  for await (const filePath of options.onlyFile ? [options.onlyFile] : walkDir(rootDir, rootDir, 20)) {
     const relPath = relative(rootDir, filePath);
-    if (pattern && !pathIncludes(relPath, pattern)
+    if (matchesGlob ? !matchesGlob(relPath) : pattern && !pathIncludes(relPath, pattern)
       && !pathIncludes(relPath.replaceAll("\\", "/"), portablePattern)) continue;
     const group = options.skipSymbolExtraction ? "" : detectLanguage(relPath);
     if (!pathsByLanguage.has(group)) pathsByLanguage.set(group, []);
@@ -223,7 +253,7 @@ export async function searchCodebase(
 
   const foldedFiles: FoldedFile[] = [];
   const matchingSymbols: SymbolMatch[] = [];
-  const symbolScores = new Map<SymbolMatch, number>();
+  const symbolScores = new Map<SymbolMatch, { exact: boolean; score: number }>();
   let totalSymbolsFound = 0;
 
   for (const [relPath, parsed] of parsedFiles) {
@@ -260,10 +290,11 @@ export async function searchCodebase(
           && queryLower.length > ownerPrefix.length
           ? matchScore(qualifiedName.toLowerCase(), [queryLower]) : 0;
         const rubyQualifiedQuery = parsed.language === 'ruby' && /[#.]/.test(queryLower);
+        const nameLower = sym.name.toLowerCase();
         const ownNameScore = rubyQualifiedQuery
           ? (sym.kind === 'method' ? qualifiedRubyScore
             : matchScore(qualifiedName.toLowerCase(), [queryLower]))
-          : matchScore(sym.name.toLowerCase(), symbolQueryParts);
+          : matchScore(nameLower, symbolQueryParts);
         const nameScore = parsed.language === "go" && sym.kind === "method"
           ? scoreGoMethodName(qualifiedName.toLowerCase(), queryLower, queryParts, sym.shortName?.toLowerCase())
           : ownNameScore || (qualifiedName.toLowerCase() === queryLower ? 10 : 0);
@@ -299,7 +330,7 @@ export async function searchCodebase(
             matchReason: reason,
           };
           fileSymbolMatches.push(match);
-          symbolScores.set(match, score);
+          symbolScores.set(match, { exact: nameLower === queryLower, score });
         }
 
         if (sym.children) {
@@ -316,11 +347,16 @@ export async function searchCodebase(
     }
   }
 
-  // Computed relevance first. Equal relevance falls back to the qualified
-  // identity, so `Beta.run` keeps Beta's method ahead of `Alpha.run`.
+  // Splitting `fetch_user` gives `fetch_users` the same name score. Prefer the
+  // whole name first, then relevance and finally the qualified identity
+  // so `Beta.run` keeps Beta's method ahead of `Alpha.run`.
   const qualifiedRank = (symbol: SymbolMatch): number => matchScore(symbol.symbolName.toLowerCase(),
     symbolPartsFor(parsedFiles.get(symbol.filePath)?.language));
-  matchingSymbols.sort((a, b) => (symbolScores.get(b)! - symbolScores.get(a)!) || (qualifiedRank(b) - qualifiedRank(a)));
+  matchingSymbols.sort((a, b) => {
+    const left = symbolScores.get(a)!;
+    const right = symbolScores.get(b)!;
+    return Number(right.exact) - Number(left.exact) || right.score - left.score || qualifiedRank(b) - qualifiedRank(a);
+  });
 
   const trimmedSymbols = matchingSymbols.slice(0, maxResults);
   const relevantFiles = new Set(trimmedSymbols.map(s => s.filePath));

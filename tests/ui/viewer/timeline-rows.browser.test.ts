@@ -221,6 +221,29 @@ const openRows = `[...document.querySelectorAll('.mem-record-row[aria-expanded="
   // About 1s here (2026-11-29; the file's 5 tests take 5.0–5.3s); 90s for a slow CI runner.
 }, 90_000);
 
+(chromeExecutablePath ? it : it.skip)('All types keeps its labels in view when the toolbar wraps', async () => {
+  let opened: Opened | undefined;
+  try {
+    opened = await openApp({ width: 320, height: 820 }, 'claude-mem-types-wrap-');
+    const { page } = opened;
+    const trigger = `document.querySelector('.mem-types-trigger')`;
+    const box = `document.querySelector('.mem-types-menu').getBoundingClientRect()`;
+    await page.evaluate(`${trigger}.focus()`);
+    await key(page, 'ArrowDown');
+    expect(await page.evaluate(`${box}.left`)).toBeGreaterThanOrEqual(0);
+
+    // Choosing a type changes the button's width without closing the menu.
+    await key(page, 'ArrowDown');
+    await key(page, 'ArrowDown');
+    await key(page, ' ');
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-checked')`)).toBe('true');
+    expect(await page.evaluate(`${box}.left`)).toBeGreaterThanOrEqual(0);
+
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 390, deviceScaleFactor: 1, mobile: true });
+    await until(page, `Math.abs(${box}.right - ${trigger}.getBoundingClientRect().right) < 1`, 'the menu back at its button edge');
+  } finally { await close(opened); }
+}, 90_000);
+
 (chromeExecutablePath ? it : it.skip)('the project picker lets a phone user find and tap a project', async () => {
   let opened: Opened | undefined;
   try {
@@ -259,6 +282,25 @@ const openRows = `[...document.querySelectorAll('.mem-record-row[aria-expanded="
     expect(await page.evaluate(`${last}.getBoundingClientRect().bottom`)).toBeLessThanOrEqual(320);
     await tap('.project-picker-option.active');
     await until(page, `document.querySelector('.project-picker-trigger').textContent === 'other-11'`, 'the last project');
+  } finally { await close(opened); }
+}, 90_000);
+
+(chromeExecutablePath ? it : it.skip)('the project picker shows the first search result after scrolling the list', async () => {
+  let opened: Opened | undefined;
+  try {
+    opened = await openApp({}, 'claude-mem-project-search-');
+    const { page, refreshProjects } = opened;
+    refreshProjects(Array.from({ length: 40 }, (_, i) => `shop-${i}`));
+    const list = `document.querySelector('.project-picker-list')`;
+    await page.evaluate(`document.querySelector('.project-picker-trigger').click()`);
+    await until(page, `document.activeElement.matches('.project-picker input') && ${list}.scrollHeight > ${list}.clientHeight`, 'the project list');
+    // Scrolling by hand leaves the first option active. A search replaces it at the same index.
+    await page.evaluate(`${list}.scrollTop = ${list}.scrollHeight`);
+    expect(await page.evaluate(`${list}.scrollTop`)).toBeGreaterThan(0);
+    await page.send('Input.insertText', { text: 'shop' });
+    const first = `document.querySelector('.project-picker-option.active')`;
+    await until(page, `${first}?.dataset.value === 'shop-0'`, 'the first matching project');
+    expect(await page.evaluate(`${first}.getBoundingClientRect().top >= ${list}.getBoundingClientRect().top`)).toBe(true);
   } finally { await close(opened); }
 }, 90_000);
 

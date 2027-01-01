@@ -1,11 +1,11 @@
-
+import { evaluateWriteTriageRule } from '../../../shared/write-triage-rules.js';
 import { logger } from '../../../utils/logger.js';
 import type { SessionManager } from '../SessionManager.js';
 import type { DatabaseManager } from '../DatabaseManager.js';
 import type { SessionStore } from '../../sqlite/SessionStore.js';
 import type { SessionEventBroadcaster } from '../events/SessionEventBroadcaster.js';
 import type { SessionCompletionHandler } from '../session/SessionCompletionHandler.js';
-import { isCodexInternalPrompt, isGrokBotInternalPrompt, isInternalProtocolPayload, stripMemoryTags } from '../../../utils/tag-stripping.js';
+import { isCodexInternalPrompt, isGrokBotInternalPrompt, isInternalProtocolPayload, stripMemoryTags, stripPromptTags } from '../../../utils/tag-stripping.js';
 import { isProjectExcluded } from '../../../utils/project-filter.js';
 import { shouldSkipAgentObservation } from '../../../shared/should-skip-agent-observation.js';
 import { isToolSkipped } from '../../../shared/is-tool-skipped.js';
@@ -280,9 +280,10 @@ export async function ingestSessionInit(
   // the key itself sends `project` and `projectKeySource`, and those win.
   const checkoutCwd = typeof payload.cwd === 'string' ? payload.cwd : '';
   const checkoutContext = !payload.project && checkoutCwd.trim() ? getProjectContext(checkoutCwd) : null;
-  // Such a host cannot check the user's project exclusions either (the CLI
-  // hooks do, before they call): skip before any session row exists.
-  if (checkoutContext) {
+  // Such a host cannot check the user's project exclusions, and neither can
+  // OpenClaw, which sends its own project name with the checkout. The CLI hooks
+  // check before they call. Skip before any session row exists.
+  if (checkoutCwd.trim()) {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
     if (isProjectExcluded(checkoutCwd, settings.CLAUDE_MEM_EXCLUDED_PROJECTS)) {
       return { status: 'skipped', reason: 'project_excluded' };
@@ -304,26 +305,29 @@ export async function ingestSessionInit(
   // Strip tagged private sections before any length cap: cutting first
   // could sever a </private> closer and leave the rest of the block visible
   // to storage (the stripper keeps unbalanced tags verbatim by design).
-  let prompt = stripMemoryTags(rawPrompt || MEDIA_PROMPT_PLACEHOLDER);
+  const { stripped, isPrivate } = stripPromptTags(rawPrompt ?? '');
+  // An image can arrive with only system reminders or injected context.
+  const fullPrompt = isPrivate ? '' : stripped || MEDIA_PROMPT_PLACEHOLDER;
+  let cleanedPrompt = fullPrompt;
 
-  const promptByteLength = Buffer.byteLength(prompt, 'utf8');
+  const promptByteLength = Buffer.byteLength(fullPrompt, 'utf8');
   if (promptByteLength > MAX_USER_PROMPT_BYTES) {
     logger.warn('HTTP', 'SessionRoutes: oversized prompt truncated at session-init boundary', {
       project,
       contentSessionId,
       promptByteLength,
       maxBytes: MAX_USER_PROMPT_BYTES,
-      preview: prompt.slice(0, 200)
+      preview: fullPrompt.slice(0, 200)
     });
-    const buf = Buffer.from(prompt, 'utf8');
-    prompt = buf.subarray(0, utf8CutIndex(buf, MAX_USER_PROMPT_BYTES)).toString('utf8');
+    const buf = Buffer.from(fullPrompt, 'utf8');
+    cleanedPrompt = buf.subarray(0, utf8CutIndex(buf, MAX_USER_PROMPT_BYTES)).toString('utf8').trimEnd();
   }
 
   logger.info('HTTP', 'SessionRoutes: handleSessionInitByClaudeId called', {
     contentSessionId,
     project,
     platformSource,
-    prompt_length: prompt?.length,
+    prompt_length: cleanedPrompt.length,
     customTitle
   });
 
@@ -336,7 +340,7 @@ export async function ingestSessionInit(
     : payload.enqueuedAtEpochMs ?? Date.now();
   let sessionDbId: number;
   try {
-    sessionDbId = store.createSDKSession(contentSessionId, project, prompt, customTitle, platformSource, eventOccurredAtEpochMs);
+    sessionDbId = store.createSDKSession(contentSessionId, project, cleanedPrompt, customTitle, platformSource, eventOccurredAtEpochMs);
   } catch (error) {
     if (error instanceof Error && error.message === 'session_deleted') {
       logDeletedSessionSkip('a user prompt', 'not_newer_than_deletion', platformSource, contentSessionId, {
@@ -376,7 +380,6 @@ export async function ingestSessionInit(
     logger.debug('HTTP', `[ALIGNMENT] New Session | contentSessionId=${contentSessionId} | prompt#=${promptNumber} | memorySessionId will be captured on first SDK response`);
   }
 
-  const cleanedPrompt = stripMemoryTags(prompt);
   const telemetryAttribution = {
     contentSessionId,
     enqueuedAtEpochMs: payload.telemetryPromptEpochMs,
@@ -385,7 +388,7 @@ export async function ingestSessionInit(
     agentType: payload.agentType,
   };
 
-  if (!cleanedPrompt || cleanedPrompt.trim() === '') {
+  if (isPrivate) {
     // v77: anchor the private turn so tool uses during it resolve to it and
     // are suppressed (PrivacyCheckValidator's entirely-private branch), and
     // so the next public turn is numbered after it. The anchor holds no
@@ -395,8 +398,7 @@ export async function ingestSessionInit(
     recordWorkStatePrivacy(store.db, telemetryAttribution, true);
     logger.debug('HOOK', 'Session init - prompt entirely private', {
       sessionId: sessionDbId,
-      promptNumber: anchoredPromptNumber,
-      originalLength: prompt.length
+      promptNumber: anchoredPromptNumber
     });
     return { status: 'skipped', reason: 'private', sessionDbId, promptNumber: anchoredPromptNumber };
   }
@@ -413,7 +415,7 @@ export async function ingestSessionInit(
   if (nativePromptId) {
     try {
       nativeAnchor = store.saveNativeUserPrompt(contentSessionId, sessionDbId, nativePromptId, cleanedPrompt,
-        rawPrompt || MEDIA_PROMPT_PLACEHOLDER, { createdAtEpoch: payload.enqueuedAtEpochMs, submittedByAgentId });
+        fullPrompt, { createdAtEpoch: payload.enqueuedAtEpochMs, submittedByAgentId });
     } catch (error) {
       if (error instanceof Error && error.message === 'Native prompt identity was reused with different text') {
         return { status: 'conflict', error: error.message };
@@ -1021,6 +1023,36 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
       project,
     });
   }
+  sessionManager.recordTriageReceived?.();
+  const reads = sessionManager.lastReadFingerprint;
+  const rulesEnabled = settings.CLAUDE_MEM_WRITE_TRIAGE_RULES === 'true';
+  // Redelivery of a live claim is not a new read and cannot earn a completion receipt.
+  if (rulesEnabled && payload.toolUseId && sessionManager.getMessageBuffer().hasSeenToolUse(sessionDbId, payload.toolUseId)) {
+    return { ok: true, status: 'skipped', reason: 'duplicate_or_live_buffer_limit' };
+  }
+  const prevRead = reads?.get(sessionDbId);
+  const prevReadSurvives = prevRead !== undefined && (
+    sessionManager.getMessageBuffer().getMessagesByIds(sessionDbId, [prevRead.messageId]).length > 0
+    || (prevRead.toolUseId ? store.hasCommittedToolUse(platformSource, payload.contentSessionId, prevRead.toolUseId) : false)
+  );
+  const rule = rulesEnabled && !media.refs.length
+    ? evaluateWriteTriageRule({ ...payload, promptNumber, cwd }, prevReadSurvives ? prevRead.fingerprint : undefined)
+    : undefined;
+  if (rule?.action === 'skip') {
+    if (payload.toolUseId) {
+      try {
+        store.markCommittedToolUses({
+          platformSource, contentSessionId: payload.contentSessionId, toolUseIds: [payload.toolUseId],
+        });
+      } catch {
+        logger.warn('DB', 'Could not save the completion receipt for a triaged tool use', { sessionDbId });
+      }
+    }
+    if (!rule.readFingerprint) reads.delete(sessionDbId);
+    sessionManager.recordTriageRuleSkipped();
+    return { ok: true, status: 'skipped', reason: 'write_triage_rule' };
+  }
+  reads?.delete(sessionDbId);
   const queuedMessageId = sessionManager.queueObservation(sessionDbId, {
     ...(payload.mcpToolName ? { mcpToolName: payload.mcpToolName } : {}),
     captureProject: platformSource === 'openclaw' || (platformSource === 'codex' && projectContext?.primary) ? captureProject : payload.turnProject,
@@ -1038,6 +1070,13 @@ export async function ingestObservation(payload: ObservationPayload, handoff: In
     ...(media.failures.length ? { mediaFailures: media.failures } : {}),
   }, payload.enqueuedAtEpochMs);
   if (queuedMessageId === 0) return { ok: true, status: 'skipped', reason: 'duplicate_or_live_buffer_limit' };
+  if (rule?.readFingerprint) {
+    reads.set(sessionDbId, {
+      fingerprint: rule.readFingerprint,
+      messageId: queuedMessageId,
+      toolUseId: typeof payload.toolUseId === 'string' ? payload.toolUseId : undefined,
+    });
+  }
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
   // A session that runs GStack records GStack's decisions, unless its project
@@ -1217,7 +1256,7 @@ export async function ingestSummarize(
   }
   const gitHead = sanitizeGitHeadFields(payload.branch, payload.commitSha);
   const queuedMessageId = sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage, promptNumber, payload.enqueuedAtEpochMs, payload.cwd,
-    gitHead, privacy.prompt, payload.turnProject);
+    gitHead, privacy.prompt, payload.turnProject, observedModel);
   if (queuedMessageId === 0) return { status: 'skipped', reason: 'live_buffer_limit' };
   // Enqueued: the hand-off point. Synchronously, before the generator kick.
   handoff.markHandedOff?.();
@@ -1244,7 +1283,7 @@ export async function ingestSummarize(
         // The session's own mode (project or GStack), so its concepts match what startup reads back.
         mode: () => resolveSessionMode(sessionManager.getSession?.(sessionDbId)),
       },
-      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage, gitHead, captureProject },
+      { sessionDbId, promptNumber, assistantText: cleanedLastAssistantMessage, gitHead, captureProject, observedModel },
     ).catch(error => {
       logger.warn('SESSION', 'Conversation observation skipped after an error', { sessionId: sessionDbId },
         error instanceof Error ? error : new Error(String(error)));

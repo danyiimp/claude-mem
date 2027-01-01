@@ -168,6 +168,7 @@ describe('resolveOpenAICompatConfig', () => {
     ['gmicloud', 'https://api.gmi-serving.com/v1', 'deepseek-ai/DeepSeek-V4.1-Flash'],
     ['voight', 'https://gateway.voight.xyz/v1', 'qwen/qwen4-35b-a3b'],
     ['haryai', 'https://api.haryai.com/v1', 'gpt-6-luna'],
+    ['builditomi', 'https://api.builditomi.com/v1', 'arka-1.3-max'],
     ['wafer', 'https://pass.wafer.ai/v1', 'DeepSeek-V4.1-Flash'],
   ])('resolves %s with its hosted endpoint and default model', (id, baseUrl, defaultModel) => {
     process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = id;
@@ -205,6 +206,11 @@ describe('resolveOpenAICompatConfig', () => {
 
   it('turns thinking off on HaryAI with the effort value its default model accepts', () => {
     expect(openAICompatReasoningBody(resolveOpenAICompatPreset('haryai').reasoningOff))
+      .toEqual({ reasoning_effort: 'none' });
+  });
+
+  it('turns thinking off on BuildItOmi with the effort value its default model accepts', () => {
+    expect(openAICompatReasoningBody(resolveOpenAICompatPreset('builditomi').reasoningOff))
       .toEqual({ reasoning_effort: 'none' });
   });
 
@@ -3411,13 +3417,13 @@ describe('openai-compatible pre-work failover pool (C2+C3)', () => {
     process.env.CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_MODEL = 'go-model';
     process.env.CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_API_KEY = 'sk-secondary';
 
-    // 1) 429 on beam -> 200 on iceman -> servedModel === 'iceman'
+    // 1) 429 on beam -> 200 on iceman, with no model reported on the response.
     const p1 = new FailoverHarnessProvider(async (_u, m) => {
       if (m === 'beam') throw new ClassifiedProviderError('429', { kind: 'rate_limit' });
       return { content: '<observations/>' };
     });
     const r1 = await p1.runQuery(p1.getConfig());
-    expect(r1.servedModel).toBe('iceman');
+    expect(r1.servedModel).toBeUndefined();
     expect(p1.calls.map((c) => c.model)).toEqual(['beam', 'iceman']);
 
     // 2a) Fresh primary 429 + iceman 404 + secondary 401 -> propagates primary's rate_limit (never secondary's auth_invalid)
@@ -3455,7 +3461,7 @@ describe('openai-compatible pre-work failover pool (C2+C3)', () => {
         return { content: '<observations/>' };
       });
       const r3 = await p3.runQuery(p3.getConfig());
-      expect(r3.servedModel).toBe('go-model');
+      expect(r3.servedModel).toBeUndefined();
       expect(p3.calls).toEqual([
         { url: 'https://primary.example/v1/chat/completions', model: 'beam', key: 'sk-primary' },
         { url: 'https://secondary.example/v1/chat/completions', model: 'go-model', key: 'sk-secondary' },
@@ -3508,7 +3514,7 @@ describe('openai-compatible pre-work failover pool (C2+C3)', () => {
     });
 
     const first = await provider.runQuery(provider.getConfig());
-    expect(first.servedModel).toBe('go-model');
+    expect(first.servedModel).toBeUndefined();
     expect(provider.calls).toHaveLength(2);
 
     const nextConfig = provider.getConfig();

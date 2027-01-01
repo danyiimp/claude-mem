@@ -111,6 +111,24 @@ describe('SearchManager.timeline() anchor dispatch', () => {
     expectAnchorRendered(text, middle.id);
   });
 
+  it.each(['P', '#P'])('a prompt ID as search prints it (%s<n>) anchors on the prompt', async prefix => {
+    const middle = seeded[24];
+    const promptId = store.saveUserPrompt(CONTENT_SESSION_ID, 2, 'Please fix the login redirect', undefined, undefined, undefined, middle.epoch + 1_000);
+    const response = await manager.timeline({ anchor: `${prefix}${promptId}`, depth_before: 2, depth_after: 2 });
+
+    expect(response.isError).not.toBe(true);
+    const text: string = response.content[0].text;
+    expect(extractObservationIds(text)).toEqual(seeded.slice(23, 27).map(o => o.id));
+    expect(text).toContain('Please fix the login redirect');
+    expect(text.split('\n').find(line => line.includes('User Prompt'))).toEndWith('<- **ANCHOR**');
+  });
+
+  it('a prompt ID that does not exist says so', async () => {
+    const response = await manager.timeline({ anchor: '#P99999' });
+    expect(response.isError).toBe(true);
+    expect(response.content[0].text).toBe('Prompt #99999 not found');
+  });
+
   it('(e) garbage anchor "123abc" returns isError: true (does NOT swallow as numeric)', async () => {
     const response = await manager.timeline({
       anchor: '123abc',
@@ -238,6 +256,29 @@ describe('SearchManager.timeline() anchor dispatch', () => {
     expect(text).not.toContain('CLAUDE_LEAK_OBS');
     expect(text).not.toContain('CLAUDE_LEAK_SUMMARY');
     expect(text).not.toContain('CLAUDE_LEAK_PROMPT');
+  });
+
+  it.each([
+    ['a narrative and facts', 'The check compared milliseconds with seconds, so every token looked valid.'],
+    ['facts only', null],
+  ])('(h) shows the token estimate that search shows for a note with %s', async (_label, narrative) => {
+    const { id } = store.storeObservation(MEMORY_SESSION_ID, PROJECT, {
+      type: 'bugfix',
+      title: 'Token expiry compared in the wrong unit',
+      subtitle: 'Expired sessions are refused again',
+      facts: ['Expiry is stored in milliseconds', 'Date.now() / 1000 was compared with it'],
+      narrative,
+      concepts: [],
+      files_read: [],
+      files_modified: ['src/auth/refresh.ts'],
+    });
+    const lastCell = (text: string) => text.split('\n').find(line => line.startsWith(`| #${id} |`))?.split(' | ').at(-1);
+
+    const found = await manager.search({ query: 'wrong unit', project: PROJECT, type: 'observations' });
+    const timeline = await manager.timeline({ anchor: id, depth_before: 0, depth_after: 0 });
+
+    expect(lastCell(found.content[0].text)).toMatch(/^~[1-9]\d* \|$/);
+    expect(lastCell(timeline.content[0].text)).toBe(lastCell(found.content[0].text));
   });
 });
 

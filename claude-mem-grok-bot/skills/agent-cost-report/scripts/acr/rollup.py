@@ -213,8 +213,9 @@ def build(usage, prices, db, scope, window_block, now=None, use_gh=True, gh=wins
     by_device = collections.defaultdict(lambda: dict(sessions=0, agent_estimated_usd=0, extrapolated_usd=0))
     for li in items:
         for d in li["device"]:
-            b = by_device[d]; b["sessions"] += 1; b["agent_estimated_usd"] += li["cost_x1e6"] if len(li["device"]) == 1 or d == LOCAL else 0
+            b = by_device[d]; b["sessions"] += 1
             b["extrapolated_usd"] += li.get("extrapolated_x1e6", 0) if d != LOCAL else 0
+    for r in rows: by_device[r.get("device") or LOCAL]["agent_estimated_usd"] += r["x1e6"] or 0   # a session can span devices, a usage row has one
     hashes = {lbl: evidence.device_hash(d) for d, lbl in dev_labels.items()}
     by_device_list = [dict(device=d, id_hash=hashes.get(d, d), sessions=b["sessions"], agent_estimated_usd=costs.usd(b["agent_estimated_usd"]),
                            extrapolated_usd=costs.usd(b["extrapolated_usd"])) for d, b in sorted(by_device.items())]
@@ -241,11 +242,17 @@ def build(usage, prices, db, scope, window_block, now=None, use_gh=True, gh=wins
     return report, evid, dict(generated_at_pt=report["generated_at_pt"], scope=scope.block(), items=review)
 
 
+def cost_known(li):
+    """False when the item's $0.00 means "unknown": no transcript and no ratio, or only models without a price."""
+    return li.get("cost_status") != "unmeasured" and not (li["attributed_usd"] == 0 and li.get("unpriced_calls"))
+
+
 def aggregate(report):
     """Everything that follows from the line items' labels; re-run after review --apply."""
     items = report["line_items"]; real = [li for li in items if not li["trivial"] and not li.get("orphan")]   # claude-mem sessions; transcript-only sessions are counted apart
     for li in items: waste_split(li)
     finished = [li for li in real if li["status"] in FINISHED]
+    priced = [li for li in finished if cost_known(li)]
     byd = {d["day_pt"]: d for d in report["by_day"]}                     # per-day outcomes follow the same statuses (stale after review otherwise)
     for d in byd.values(): d["finished_outcomes"] = 0
     for li in finished:                                                  # the same set as the headline: never a transcript-only item
@@ -257,7 +264,8 @@ def aggregate(report):
              transcript_only_projects=len({li["project"] for li in items if li.get("orphan")}),
              devices=len({d for li in items for d in li["device"]}), finished_outcomes=len(finished),
              ship_events=len({x for li in items for x in li["ship_titles"]}),
-             cost_per_completed_outcome=round(sum(li["attributed_usd"] for li in finished) / len(finished), 2) if finished else None,
+             cost_per_completed_outcome=round(sum(li["attributed_usd"] for li in priced) / len(priced), 2) if priced else None,
+             priced_outcomes=len(priced),
              waste_rate=round(wasted / total, 4) if total else None, recovery_share=round(rec / total, 4) if total else None,
              wasted_usd=round(wasted, 2), recovery_usd=round(rec, 2))
     cats = collections.defaultdict(lambda: dict(sessions=0, finished=0, agent_x1e6=0, extrapolated_x1e6=0, wasted_usd=0.0, recovery_usd=0.0, active_minutes=0.0))

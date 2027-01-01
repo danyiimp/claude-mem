@@ -361,10 +361,12 @@ const SECRET_PATTERNS: RegExp[] = [
   /(?<=\\[nrt]|\b)phx_[A-Za-z0-9_]{43,48}(?!\w)/g,                                    // PostHog personal API keys
   /(?<=(?:aws_session_token|SessionToken)(?:\\{0,3}["'])?(?:\s{0,8}[=:,]\s{0,8}|(?:[ \t]|\\{1,3}t){1,8})(?:\\{0,3}["'])?)[A-Za-z0-9/+=]{100,}(?![A-Za-z0-9/+=_-]|[.][A-Za-z0-9])/gi, // AWS session tokens
   /(?<=(?:AccountKey|SharedAccessKey)(?:\\{0,3}["'])?\s{0,8}[=:]\s{0,8}(?:\\{0,3}["'])?)(?:[A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{43}=)(?![A-Za-z0-9+/=])/gi, // keys in Azure connection strings
+  /(?<=(?:[?&;]|\\{1,3}u0026|[ \"']|^)sig=)(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])/g, // signatures in Azure SAS URLs
   /(?<=\\[nrt]|\b)rdme_[a-z0-9]{70}(?!\w)/g, // ReadMe API keys
   /(?<=\\[nrt]|\b)(?:AIza[0-9A-Za-z_-]{35}\b|AQ\.Ab[0-9A-Za-z_-]{40,})/g,                                    // Google API keys
   /(?<=\\[nrt]|\b)pcsk_[A-Za-z0-9]{5,6}_[A-Za-z0-9]{63}(?!\w)/g,                // Pinecone API keys
   /(?<=\\[nrt]|\b)npm_[A-Za-z0-9]{36}\b/g,                                      // npm tokens
+  /(?<=:_authToken\s{0,8}=\s{0,8}(?:\\{0,3}[\"'])?)[A-Za-z0-9_.+/=-]{16,}/g, // registry tokens in .npmrc without an npm_ prefix
   /(?<=\\[nrt]|\b)nvapi-[A-Za-z0-9_-]{32,}(?!\w)/g,                             // NVIDIA NIM keys
   /(?<=\\[nrt]|\b)rc_live_[A-Za-z0-9_-]{24,}(?!\w)/g,                           // Runcrate keys
   /(?<=\\[nrt]|\b)ico-[A-Za-z0-9]{32}(?![\w-])/g, // Infracost API keys
@@ -421,6 +423,16 @@ const SECRET_PATTERNS: RegExp[] = [
   /(?<=\\[nrt]|\b)HRKU-AA[0-9A-Za-z_-]{58}(?![\w-])/g,                          // Heroku API keys
   /(?<=\\[nrt]|\b)pnu_[A-Za-z0-9]{36}(?!\w)/g,                                  // Prefect Cloud API keys
   /(?<=\\[nrt]|\b)ATATT3[A-Za-z0-9_=-]{186}(?![\w=-])/g,                        // Atlassian API tokens
+  /(?<=\\[nrt]|\b)sk_[a-f0-9]{48}(?!\w)/g, // ElevenLabs API keys
+  /(?<=\\[nrt]|\b)fw_[A-Za-z0-9]{20,40}(?!\w)/g, // Fireworks AI API keys
+  /(?<=\\[nrt]|\b)tvly-[A-Za-z0-9_-]{20,}(?!\w)/g, // Tavily API keys
+  /(?<=\\[nrt]|\b)fc-[a-f0-9]{32}(?![\w-])/g, // Firecrawl API keys
+  /(?<=\\[nrt]|\b)pat-(?:na|eu|ap)[0-9]-[A-Za-z0-9]{8}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{12}(?![\w-])/g, // HubSpot private app tokens
+  /(?<=\\[nrt]|\b)vercel_blob_rw_[A-Za-z0-9]+_[A-Za-z0-9]{20,}(?!\w)/g, // Vercel Blob read-write tokens
+  /(?<=\\[nrt]|\b)sl\.(?:u\.)?[A-Za-z0-9_-]{130,}(?!\w)/g, // Dropbox access tokens
+  /(?<=\\[nrt]|\b)tfp_[A-Za-z0-9_]{40,59}(?!\w)/g, // Typeform personal access tokens
+  /(?<=\\[nrt]|\b)(?:AKCp[A-Za-z0-9]{69}|cmVmdGtu[A-Za-z0-9]{56})(?!\w)/g, // JFrog Artifactory API keys and reference tokens
+  /(?<=\\[nrt]|\b)[0-9a-f]{32}-us[0-9]{1,2}(?![\w-])/g, // Mailchimp API keys
   /(?<=\\[nrt]|\b)cmem_[A-Za-z0-9_-]{32,}(?!\w)/g,                              // claude-mem server API keys
   /(?<=\\[nrt]|\b)cm_pro_[A-Za-z0-9_-]{8,}(?!\w)/g,                             // claude-mem Pro memory keys
   new RegExp(String.raw`(?<=${webhookHost(String.raw`hooks\.slack\.com`)}\/(?:services|workflows|triggers)\/T[A-Z0-9]+\/[A-Z0-9]+\/(?:[0-9]+\/)?)[A-Za-z0-9]{20,}(?!\w)`, "g"), // Slack incoming/workflow/trigger webhooks
@@ -506,7 +518,7 @@ function redactSecrets(text: string): string {
 // (STRIP_TAGS_RE through stripPrivacyRegions, used by its clean()), for the same
 // reason as the redaction copy above. Change both copies together;
 // tests/cowork/eve-provider-redaction-parity.test.ts holds them equal.
-const STRIP_TAGS_RE = /<(\/(?=[\w-]+\s*>))?(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)(?![\w-])[^>]*>/g;
+const STRIP_TAGS_RE = /<(\/(?=[\w-]+\s*>))?(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)(?![\w-])[^>]*>/gi;
 const ESCAPED_PRIVATE_TAG_RE = /&lt;(\/(?=private\s*&gt;))?(private)(?![\w-])(?:\s*&gt;)?/gi;
 
 // Each closing tag ends the earliest region of its name still open, as in

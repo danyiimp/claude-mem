@@ -43,17 +43,39 @@ export function MenuButton({ label, icon, triggerClassName = '', menuClassName =
   }, []);
 
   useLayoutEffect(() => {
+    if (!open || align !== 'end') return;
+    const wrapper = wrapperRef.current, popover = menuRef.current?.parentElement;
+    if (!wrapper || !popover) return;
+    // A wrapped toolbar can put an end-aligned button first on its line.
+    // Leave the same 12px gutter as the popover's max-width.
+    const position = () => {
+      const room = wrapper.getBoundingClientRect().right - 12;
+      popover.style.right = `${Math.min(0, room - popover.offsetWidth)}px`;
+    };
+    position();
+    window.addEventListener('resize', position);
+    return () => {
+      window.removeEventListener('resize', position);
+      popover.style.right = '';
+    };
+  }, [open, align, label]);
+
+  useLayoutEffect(() => {
     if (!open) { setOpenUp(false); return; }
     const menu = menuRef.current, trigger = triggerRef.current;
-    if (menu && trigger) {
+    if (!openUp && menu && trigger) {
       // Open upward only when the menu would leave the window below and fits above.
       const below = window.innerHeight - trigger.getBoundingClientRect().bottom;
       const above = trigger.getBoundingClientRect().top;
-      setOpenUp(menu.offsetHeight > below && above > below);
+      if (menu.offsetHeight > below && above > below) {
+        // Focus after the menu moves. Focusing an item below the button first can scroll the list.
+        setOpenUp(true);
+        return;
+      }
     }
     const all = items();
     (focusOnOpen.current === 'last' ? all.at(-1) : all[0])?.focus();
-  }, [open]);
+  }, [open, openUp]);
 
   const reportOpen = useRef(onOpenChange);
   reportOpen.current = onOpenChange;

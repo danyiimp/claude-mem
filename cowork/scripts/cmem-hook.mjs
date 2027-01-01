@@ -99,9 +99,19 @@ const CFG = loadConfig();
 // Root Cowork sessions land on cmem_work_root; project folders get cmem_work_<folder>.
 const GENERIC_DIRS = new Set(['', '/', 'root', 'claude', 'user', 'home', 'work', 'workspace', 'tmp', 'uploads', 'outputs']);
 
+// Hosted ingest drops an event whose project has anything but A-Z a-z 0-9 _ . -, so
+// letters of other scripts can't stay in the name. A hash of the folder name stands
+// in for them, or "Клиент 2026" and "Налоги 2026" would share one project. Accented
+// Latin letters are just left out, so those folders keep the project they have.
+const NON_LATIN_LETTER = /(?![\p{Script=Latin}\p{Script=Common}])\p{L}/u;
+
 function resolveProject(cwd) {
   const base = String(cwd || process.cwd() || '').replace(/\/+$/, '').split('/').pop() || '';
   const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  if (NON_LATIN_LETTER.test(base)) {
+    const hash = createHash('sha256').update(base.normalize('NFC').toLowerCase()).digest('hex').slice(0, 8);
+    return 'cmem_work_' + (slug ? slug + '-' : '') + hash;
+  }
   return 'cmem_work_' + (GENERIC_DIRS.has(slug) ? 'root' : slug);
 }
 
@@ -310,10 +320,12 @@ const SECRET_PATTERNS = [
   /(?<=\\[nrt]|\b)phx_[A-Za-z0-9_]{43,48}(?!\w)/g,                                    // PostHog personal API keys
   /(?<=(?:aws_session_token|SessionToken)(?:\\{0,3}["'])?(?:\s{0,8}[=:,]\s{0,8}|(?:[ \t]|\\{1,3}t){1,8})(?:\\{0,3}["'])?)[A-Za-z0-9/+=]{100,}(?![A-Za-z0-9/+=_-]|[.][A-Za-z0-9])/gi, // AWS session tokens
   /(?<=(?:AccountKey|SharedAccessKey)(?:\\{0,3}["'])?\s{0,8}[=:]\s{0,8}(?:\\{0,3}["'])?)(?:[A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{43}=)(?![A-Za-z0-9+/=])/gi, // keys in Azure connection strings
+  /(?<=(?:[?&;]|\\{1,3}u0026|[ \"']|^)sig=)(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])/g, // signatures in Azure SAS URLs
   /(?<=\\[nrt]|\b)rdme_[a-z0-9]{70}(?!\w)/g, // ReadMe API keys
   /(?<=\\[nrt]|\b)(?:AIza[0-9A-Za-z_-]{35}\b|AQ\.Ab[0-9A-Za-z_-]{40,})/g,                                    // Google API keys
   /(?<=\\[nrt]|\b)pcsk_[A-Za-z0-9]{5,6}_[A-Za-z0-9]{63}(?!\w)/g,                // Pinecone API keys
   /(?<=\\[nrt]|\b)npm_[A-Za-z0-9]{36}\b/g,                                      // npm tokens
+  /(?<=:_authToken\s{0,8}=\s{0,8}(?:\\{0,3}[\"'])?)[A-Za-z0-9_.+/=-]{16,}/g, // registry tokens in .npmrc without an npm_ prefix
   // Vendor provider keys, matching the worker's redaction set
   // (src/utils/redaction.ts): NVIDIA NIM, Runcrate, Groq, xAI and Perplexity
   // all issue prefixed keys that no pattern above claims, so a key pasted as
@@ -379,6 +391,16 @@ const SECRET_PATTERNS = [
   /(?<=\\[nrt]|\b)HRKU-AA[0-9A-Za-z_-]{58}(?![\w-])/g,                          // Heroku API keys
   /(?<=\\[nrt]|\b)pnu_[A-Za-z0-9]{36}(?!\w)/g,                                  // Prefect Cloud API keys
   /(?<=\\[nrt]|\b)ATATT3[A-Za-z0-9_=-]{186}(?![\w=-])/g,                        // Atlassian API tokens
+  /(?<=\\[nrt]|\b)sk_[a-f0-9]{48}(?!\w)/g, // ElevenLabs API keys
+  /(?<=\\[nrt]|\b)fw_[A-Za-z0-9]{20,40}(?!\w)/g, // Fireworks AI API keys
+  /(?<=\\[nrt]|\b)tvly-[A-Za-z0-9_-]{20,}(?!\w)/g, // Tavily API keys
+  /(?<=\\[nrt]|\b)fc-[a-f0-9]{32}(?![\w-])/g, // Firecrawl API keys
+  /(?<=\\[nrt]|\b)pat-(?:na|eu|ap)[0-9]-[A-Za-z0-9]{8}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{12}(?![\w-])/g, // HubSpot private app tokens
+  /(?<=\\[nrt]|\b)vercel_blob_rw_[A-Za-z0-9]+_[A-Za-z0-9]{20,}(?!\w)/g, // Vercel Blob read-write tokens
+  /(?<=\\[nrt]|\b)sl\.(?:u\.)?[A-Za-z0-9_-]{130,}(?!\w)/g, // Dropbox access tokens
+  /(?<=\\[nrt]|\b)tfp_[A-Za-z0-9_]{40,59}(?!\w)/g, // Typeform personal access tokens
+  /(?<=\\[nrt]|\b)(?:AKCp[A-Za-z0-9]{69}|cmVmdGtu[A-Za-z0-9]{56})(?!\w)/g, // JFrog Artifactory API keys and reference tokens
+  /(?<=\\[nrt]|\b)[0-9a-f]{32}-us[0-9]{1,2}(?![\w-])/g, // Mailchimp API keys
   /(?<=\\[nrt]|\b)cmem_[A-Za-z0-9_-]{32,}(?!\w)/g,                              // claude-mem server API keys
   /(?<=\\[nrt]|\b)cm_pro_[A-Za-z0-9_-]{8,}(?!\w)/g,                             // claude-mem Pro memory keys
   // Incoming webhook URLs carry their secret in the path, so only the last
@@ -469,7 +491,7 @@ function redactSecrets(s) {
 // claude-mem's documented privacy convention: <private>…</private> regions are
 // never stored. Same tag list as the local plugin's src/utils/tag-stripping.ts
 // (context/system tags are dropped too so injected blocks don't echo back in).
-const STRIP_TAGS_RE = /<(\/(?=[\w-]+\s*>))?(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)(?![\w-])[^>]*>/g;
+const STRIP_TAGS_RE = /<(\/(?=[\w-]+\s*>))?(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)(?![\w-])[^>]*>/gi;
 const ESCAPED_PRIVATE_TAG_RE = /&lt;(\/(?=private\s*&gt;))?(private)(?![\w-])(?:\s*&gt;)?/gi;
 
 // Each closing tag ends the earliest region of its name still open, as in
@@ -907,7 +929,7 @@ function stripPrivate(s) {
 // prompt with every tag stripped. Used as the relevance query for injection.
 function promptQuery(prompt, cap = 500) {
   if (typeof prompt !== 'string' || !prompt) return '';
-  const body = stripPrivate(prompt).replace(/<(system-note|system-reminder|project-instructions|claude-mem-context)\b[^>]*>[\s\S]*?<\/\1>/g, ' ');
+  const body = stripPrivate(prompt).replace(/<(system-note|system-reminder|project-instructions|claude-mem-context)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
   const parts = [];
   for (const m of body.matchAll(/<(message|cited|note)\b([^>]*)>([\s\S]*?)<\/\1>/g)) {
     if (m[1] === 'message' && !/trigger="true"/.test(m[2])) continue;

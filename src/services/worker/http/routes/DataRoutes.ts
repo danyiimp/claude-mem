@@ -93,13 +93,14 @@ const OBSERVATIONS_BATCH_MAX_IDS = 100;
 /**
  * Integer ids, plus the two cross-device references top of mind hands out:
  * `observation:<43>` doc ids and `top-of-mind:<node>` links
- * (docs/architecture/top-of-mind.md). Digit strings stay integer ids.
+ * (docs/architecture/top-of-mind.md). Digit strings stay integer ids, also with
+ * the `#` that search, timeline and context print in front of them.
  */
 const observationReferenceArrayLike = z.preprocess((value) => {
   const split = (input: unknown): unknown => {
     if (typeof input !== 'string') return input;
     const trimmed = input.trim();
-    return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+    return /^#?\d+$/.test(trimmed) ? Number(trimmed.replace('#', '')) : trimmed;
   };
   if (Array.isArray(value)) return value.map(split);
   if (typeof value === 'string') {
@@ -171,17 +172,24 @@ const sdkSessionsBatchSchema = z.object({
 // and the adapters' advertised `maxItems`.
 const TOOL_USES_BATCH_MAX_IDS = 100;
 
+// Observations and deep search name a tool call `#T42`: its numeric id. An opaque
+// tool_use_id never has that form, and stays as it is.
+const toolUseReference = (item: unknown): unknown => {
+  const listed = typeof item === 'string' ? /^#?T(\d+)$/.exec(item.trim()) : null;
+  return listed ? Number(listed[1]) : item;
+};
+
 const toolUsesBatchSchema = z.object({
   ids: z.preprocess((value) => {
-    if (Array.isArray(value)) return value;
+    if (Array.isArray(value)) return value.map(toolUseReference);
     if (typeof value === 'string') {
       try {
         const parsed = JSON.parse(value);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed.map(toolUseReference);
       } catch {
         // not JSON, fall through to comma split
       }
-      return value.split(',').map((part) => part.trim()).filter(Boolean);
+      return value.split(',').map((part) => part.trim()).filter(Boolean).map(toolUseReference);
     }
     return value;
   }, z.array(z.union([z.number().int(), z.string()])).max(TOOL_USES_BATCH_MAX_IDS)),
@@ -305,6 +313,8 @@ export class DataRoutes extends BaseRouteHandler {
 
     app.get('/api/observation/:id', this.handleGetObservationById.bind(this));
     app.get('/api/observations/by-file', this.handleGetObservationsByFile.bind(this));
+    app.get('/api/observations/superseded', this.handleListSupersededObservations.bind(this));
+    app.post('/api/observation/:id/restore', requireLocalhost, this.handleRestoreObservation.bind(this));
     app.post('/api/observations/batch', validateBody(observationsBatchSchema), this.handleGetObservationsByIds.bind(this));
     app.get('/api/session/:id', this.handleGetSessionById.bind(this));
     app.post('/api/sdk-sessions/batch', validateBody(sdkSessionsBatchSchema), this.handleGetSdkSessionsByIds.bind(this));
@@ -371,6 +381,37 @@ export class DataRoutes extends BaseRouteHandler {
     res.json(withObservationMedia(observation, true));
   });
 
+  private handleListSupersededObservations = this.wrapHandler((req: Request, res: Response): void => {
+    // This listing always uses OFFSET. Cursor requests skip the feed's offset cap.
+    if (req.query.cursor !== undefined || (req.query.project !== undefined && typeof req.query.project !== 'string')) {
+      this.badRequest(res, 'Use offset pagination and at most one project');
+      return;
+    }
+    const page = this.parsePaginationParams(req, res);
+    if (!page) return;
+    const { project, limit, offset } = page;
+    const { items, total } = this.dbManager.getSessionStore().listSupersededObservations({ project, limit, offset });
+    res.json({ items: items.map(row => withObservationMedia(row, true)), total, limit, offset });
+  });
+
+  private handleRestoreObservation = this.wrapHandler((req: Request, res: Response): void => {
+    if (isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: 'Observation restores from a different origin are not allowed' });
+      return;
+    }
+    const id = this.parseIntParam(req, res, 'id');
+    if (id === null) return;
+    const { found, restored, project } = this.dbManager.getSessionStore().restoreSupersededObservation(id);
+    if (!found) {
+      this.notFound(res, `Observation #${id} not found`);
+      return;
+    }
+    if (restored && project) {
+      emitContextInvalidation({ projects: [project] }, 'restoreObservation', 'removal');
+    }
+    res.json({ id, restored, alreadyActive: !restored });
+  });
+
   private handleGetObservationsByFile = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     // #2691 — `path` may be repeated (?path=abs&path=rel) to carry multiple
     // candidate forms (absolute, project-root-relative, cwd-relative) so the
@@ -390,9 +431,12 @@ export class DataRoutes extends BaseRouteHandler {
     const limit = Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined;
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
 
+    // The edit guard asks only for decisions, security records and gotchas.
+    const activeGuardOnly = req.query.guard === 'true';
+
     const db = this.dbManager.getSessionStore().db;
     const lookup = (branchScope: BranchScope | null) =>
-      getObservationsByFilePath(db, candidatePaths, { projects, limit, platformSource, branchScope });
+      getObservationsByFilePath(db, candidatePaths, { projects, limit, platformSource, branchScope, activeGuardOnly });
     let observations = lookup(null);
     // As in search, another browser page must never choose a directory for git.
     const head = isForeignBrowserRead(req) ? null : parseBranchHead(req.query.headRepo, req.query.headBranch, req.query.headSha);
@@ -1011,6 +1055,7 @@ export class DataRoutes extends BaseRouteHandler {
       parkedSessions,
       lastSuccessfulStoreAt,
       abandonedStallSessions,
+      triageStats: this.sessionManager.getTriageStats(),
       expiredObserverInputs,
       evictedParkedObserverInputs,
       skippedFullBufferObserverInputs,

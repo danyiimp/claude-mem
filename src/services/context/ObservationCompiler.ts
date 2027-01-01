@@ -4,6 +4,7 @@ import { existsSync } from 'fs';
 import type { Database } from 'bun:sqlite';
 import { logger } from '../../utils/logger.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
+import { isPrivatePromptRow } from '../../shared/deliverables-transcript.js';
 import { findLastJsonlEntryBackward } from '../../shared/transcript-parser.js';
 import { CLAUDE_CONFIG_DIR } from '../../shared/paths.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
@@ -22,6 +23,7 @@ import type {
 } from './types.js';
 import { SUMMARY_LOOKAHEAD } from './types.js';
 import { CONCEPT_ARRAY_JSON_SQL } from '../sqlite/concept-array-sql.js';
+import { hasSupersededByColumn } from '../sqlite/observations/supersede.js';
 import { projectReadKeys } from '../sqlite/project-read-keys.js';
 import { asMs, MILLIS_EPOCH_FLOOR } from '../telemetry/common.js';
 import { branchScopeSql, type BranchScope } from '../git/branch-visibility.js';
@@ -188,7 +190,9 @@ export function queryObservationsNewest(
   // Match the keyword reader: legacy concepts can be plain or JSON strings.
   // Normalize before json_each so malformed JSON cannot fail the whole query.
   const branchFilter = branchScopeSql('o.commit_sha', options.branchScope);
+  const supersededFilter = hasSupersededByColumn(db.db) ? 'AND o.superseded_by IS NULL' : '';
   const filterSql = `(? IS NULL OR s.platform_source = ?)
+      ${supersededFilter}
       ${agentFilter}
       ${branchFilter ? `AND ${branchFilter.sql}` : ''}
       AND (${allManual} (
@@ -355,6 +359,8 @@ export function cwdToDashed(cwd: string): string {
 
 function assistantTextFromEntry(entry: any): string | undefined {
   if (entry?.type !== 'assistant' || !Array.isArray(entry.message?.content)) return undefined;
+  // Claude Code writes its own notices (usage limit, API error) as replies from this model.
+  if (entry.message.model === '<synthetic>') return undefined;
   let text = '';
   for (const block of entry.message.content) {
     if (block?.type === 'text' && typeof block.text === 'string') text += block.text;
@@ -371,7 +377,19 @@ export function extractPriorMessages(transcriptPath: string): PriorMessages {
     // SessionStart needs one reply, not an in-memory copy of a long session.
     // Reuse the chunked reader while keeping this path's text-only semantics
     // (no synthetic tool-only reply).
-    return { assistantMessage: findLastJsonlEntryBackward(transcriptPath, assistantTextFromEntry) ?? '' };
+    // Hold the reply until its prompt is in view: a wholly private prompt's
+    // turn leaves no memory, so its reply stays out too.
+    let reply: string | undefined;
+    findLastJsonlEntryBackward(transcriptPath, entry => {
+      if (!reply) {
+        reply = assistantTextFromEntry(entry);
+        return undefined;
+      }
+      const isPrivate = isPrivatePromptRow(entry);
+      if (isPrivate) reply = undefined;
+      return isPrivate === false ? true : undefined;
+    });
+    return { assistantMessage: reply ?? '' };
   } catch (error) {
     if (error instanceof Error) {
       logger.failure('WORKER', 'Failed to extract prior messages from transcript', { transcriptPath }, error);

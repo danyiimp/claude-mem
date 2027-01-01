@@ -31,16 +31,29 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  ReadResourceRequestSchema,
   RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  ANTIGRAVITY_MEMORY_BOARD_TOOL_NAMES,
+  createMemoryBoardTools,
+  isAntigravityMemoryBoardConfigured,
+  isAntigravityMemoryBoardEnabled,
+  isAntigravityPanelDisabled,
+  MEMORY_BOARD_MIME_TYPE,
+  MEMORY_BOARD_RESOURCE_DESCRIPTOR,
+  MEMORY_BOARD_RESOURCE_URI,
+  readMemoryBoardHtml,
+} from './mcp-memory-board.js';
 import { getWorkerBaseUrl, getWorkerPort, workerHttpRequest, resolveWorkerScriptPath } from '../shared/worker-utils.js';
 import { isLoopbackHostname } from '../shared/worker-url.js';
 import { ensureWorkerStarted } from '../services/worker-spawner.js';
 import { searchCodebase, formatSearchResults } from '../services/smart-file-read/search.js';
-import { parseFile, formatFoldedView, unfoldSymbol, formatAvailableSymbols } from '../services/smart-file-read/parser.js';
+import { parseFile, explainNoSymbols, formatFoldedView, unfoldSymbol, formatAvailableSymbols } from '../services/smart-file-read/parser.js';
 import { treeSitterCliUnavailableMessage } from '../services/smart-file-read/tree-sitter-bin-path.js';
-import { resolveWithinWorkspace } from '../services/smart-file-read/workspace-path.js';
+import { resolveSearchTarget, resolveWithinWorkspace } from '../services/smart-file-read/workspace-path.js';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { REVIEW_STACK_CARD_TOOL_SCHEMA, REVIEW_STACK_IMPORT_LIMIT } from '../shared/review-stack.js';
@@ -89,7 +102,7 @@ import { parseProjectList, projectsQueryValues } from '../shared/project-list.js
 import { postCorpusRequestOverSse } from './corpus-worker-stream.js';
 import { withWorkerRestartOnRefusedConnection } from './worker-restart.js';
 import { ProgressiveSearchError, progressiveSearchToolError } from '../shared/progressive-search.js';
-import { formatMcpPayload, formatWorkerMcpResponse, formatWorkStateMcpResponse, mcpTextResult, workerFailureText, serverFailureText, type McpTextPurpose, type McpTextResult } from './mcp-text-format.js';
+import { formatMcpPayload, formatWorkerMcpResponse, formatWorkStateMcpResponse, mcpTextResult, withMissingObservationIds, workerFailureText, serverFailureText, type McpTextPurpose, type McpTextResult } from './mcp-text-format.js';
 import { getRequestCwd, runWithCwd } from './request-context.js';
 import { ACCESS_REQUEST_ANSWERS } from '../shared/access-requests.js';
 import { TOP_OF_MIND_KINDS, TOP_OF_MIND_MARK_EVENTS, TOP_OF_MIND_STATUSES } from '../services/work-view/top-of-mind-lists.mjs';
@@ -244,7 +257,10 @@ async function requestWorker(endpoint: string, opts: WorkerCallOptions): Promise
     const text = await response.text();
     return endpoint === '/api/work-state' ? formatWorkStateMcpResponse(text) : mcpTextResult(text);
   }
-  return formatWorkerMcpResponse(workerResultPurpose(endpoint, Boolean(opts.body)), await response.json());
+  const payload = await response.json();
+  const result = formatWorkerMcpResponse(workerResultPurpose(endpoint, Boolean(opts.body)), payload);
+  return endpoint === '/api/observations/batch' && opts.body
+    ? withMissingObservationIds(result, opts.body, payload) : result;
 }
 
 /**
@@ -735,7 +751,16 @@ const tools: McpToolDefinition[] = [
         text: { type: 'string', description: 'Durable memory text.' },
         title: { type: 'string', description: 'Concise searchable title.' },
         project: { type: 'string', description: 'Project name (e.g. repository folder name or org/repo slug), not a filesystem path; defaults to the active checkout.' },
-        metadata: { type: 'object', additionalProperties: true, description: 'Optional provenance or source metadata. platformSource defaults to CLAUDE_MEM_PLATFORM_SOURCE on the MCP server, then claude.' },
+        platformSource: { type: 'string', description: 'Originating app or platform, independent of project. Omit unknown attribution fields.' },
+        source: { type: 'string', description: 'Alias for platformSource. An explicit platformSource wins.' },
+        model: { type: 'string', description: 'Model that wrote this note, if known.' },
+        provider: { type: 'string', description: 'Provider of the writing model.' },
+        producer: { type: 'string', description: 'Author or app that wrote this note.' },
+        transport: { type: 'string', description: 'Tool or workflow that delivered the note to the worker.' },
+        observedModel: { type: 'string', description: 'Model whose activity the note describes.' },
+        agentType: { type: 'string', description: 'Agent type, if known. Supplying both agentType and agentId marks a subagent observation.' },
+        agentId: { type: 'string', description: 'Agent identifier, if known.' },
+        metadata: { type: 'object', additionalProperties: true, description: 'Optional metadata. Without an explicit source, metadata.platformSource or the MCP launch platform sets the source.' },
       },
       required: ['text'],
       additionalProperties: false,
@@ -743,7 +768,9 @@ const tools: McpToolDefinition[] = [
     handler: async (args: any) => {
       if (selectRuntime() === 'server') return mcpTextResult('save_memory requires worker runtime. To save a note in the selected server, use observation_add with content and optional projectId.', true);
       // The worker can serve multiple hosts. Only this MCP process knows its launch source.
-      const metadata = withDefaultPlatformSource(args?.metadata, process.env.CLAUDE_MEM_PLATFORM_SOURCE);
+      const metadata = args?.platformSource !== undefined || args?.source !== undefined
+        ? args?.metadata
+        : withDefaultPlatformSource(args?.metadata, process.env.CLAUDE_MEM_PLATFORM_SOURCE);
       // Send the checkout so the worker applies CLAUDE_MEM_EXCLUDED_PROJECTS to
       // an explicit note exactly as it does to an HTTP save (#6098). The project
       // stays the caller's or the active checkout's; the checkout only gates the
@@ -859,11 +886,11 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
   },
   {
     name: 'timeline',
-    description: 'Step 2: Get context around an observation ID or query. Use an S-prefixed summary ID (e.g. S42) as anchor to read its recorded progress and next steps. Params: anchor OR query, depth_before, depth_after, project',
+    description: 'Step 2: Get context around an observation ID or query. Use an S-prefixed summary ID (e.g. S42) as anchor to read its recorded progress and next steps, or a P-prefixed prompt ID (e.g. P7) for the work around a prompt. Params: anchor OR query, depth_before, depth_after, project',
     inputSchema: {
       type: 'object',
       properties: {
-        anchor: { type: ['number', 'string'], description: 'Observation ID (string ID in server runtime) or S-prefixed session summary ID (worker only)' },
+        anchor: { type: ['number', 'string'], description: 'Observation ID (string ID in server runtime), or S-prefixed session summary ID or P-prefixed prompt ID (worker only)' },
         query: { type: 'string', description: 'Query to find anchor automatically' },
         depth_before: { type: 'number', description: 'Items before anchor (default 3)' },
         depth_after: { type: 'number', description: 'Items after anchor (default 3)' },
@@ -930,7 +957,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
           type: 'array',
           maxItems: 100,
           items: { type: ['number', 'string'] },
-          description: 'Tool-use ids to fetch (required, at most 100; split larger selections). For #T42 in get_observations or deep search, pass the number 42. Never reuse observation IDs. Also accepts opaque tool_use_id strings.'
+          description: 'Tool-use ids to fetch (required, at most 100; split larger selections). For #T42 in get_observations or deep search, pass "#T42" or the number 42. Never reuse observation IDs. Also accepts opaque tool_use_id strings.'
         },
         limit: { type: 'number', description: 'Max rows to return (default 100, max 200)' },
         project: { type: 'string', description: 'Filter by project name' },
@@ -1353,7 +1380,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
         },
         path: {
           type: 'string',
-          description: 'Root directory to search (default: current working directory)'
+          description: 'Directory, or a single file, to search (default: current working directory)'
         },
         max_results: {
           type: 'number',
@@ -1361,14 +1388,15 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
         },
         file_pattern: {
           type: 'string',
-          description: 'Substring filter for file paths (e.g. ".ts", "src/services"). It is matched against paths below `path`, relative to the searched directory, so with path "./src" use "services", not the reported "src/services".'
+          description: 'Filter for file paths: part of a path (e.g. ".ts", "src/services") or a glob (e.g. "*.test.ts", "services/**/*.{ts,tsx}"). It is matched against paths below `path`, relative to the searched directory, so with path "./src" use "services", not the reported "src/services".'
         }
       },
       required: ['query']
     },
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     handler: async (args: any) => {
-      const rootDir = await resolveWithinWorkspace(args.path || getRequestCwd(), getRequestCwd());
+      const { rootDir, onlyFile } = await resolveSearchTarget(
+        await resolveWithinWorkspace(args.path || getRequestCwd(), getRequestCwd()), args.path);
       // Check the CLI before any parsing (#4758): with a broken install,
       // symbol extraction stalls on build/query timeouts, so skip it up
       // front while keeping path matches, which need no tree-sitter.
@@ -1376,6 +1404,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
       const result = await searchCodebase(rootDir, args.query, {
         maxResults: args.max_results || 20,
         filePattern: args.file_pattern,
+        onlyFile,
         skipSymbolExtraction: unavailableCli !== null,
       });
       // smart_outline and smart_unfold resolve file_path from the workspace, so
@@ -1444,7 +1473,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
       return {
         content: [{
           type: 'text' as const,
-          text: `Could not parse ${args.file_path}. File may be unsupported or empty.`
+          text: explainNoSymbols(parsed, content, args.file_path)
         }]
       };
     }
@@ -1481,7 +1510,7 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
       return {
         content: [{
           type: 'text' as const,
-          text: `Could not parse ${args.file_path}. File may use an unsupported language or be empty.`
+          text: explainNoSymbols(parsed, content, args.file_path)
         }]
       };
     }
@@ -1653,6 +1682,28 @@ function teamBrainJoined(): boolean {
   return cachedTeamBrainJoined;
 }
 
+let cachedAntigravityPanelStamp: string | undefined;
+let cachedAntigravityPanelDisabled: boolean | undefined;
+
+function antigravityPanelDisabled(): boolean {
+  let stamp = 'missing';
+  try {
+    const stat = statSync(USER_SETTINGS_PATH, { bigint: true });
+    stamp = `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
+  } catch {
+    stamp = 'missing';
+  }
+  const envFlag = process.env.CLAUDE_MEM_ANTIGRAVITY_PANEL_DISABLED ?? '';
+  const fullStamp = `${stamp}|${envFlag}`;
+  if (cachedAntigravityPanelDisabled !== undefined && cachedAntigravityPanelStamp === fullStamp) {
+    return cachedAntigravityPanelDisabled;
+  }
+  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, true, { readOnly: true });
+  cachedAntigravityPanelStamp = fullStamp;
+  cachedAntigravityPanelDisabled = isAntigravityPanelDisabled(settings, process.env);
+  return cachedAntigravityPanelDisabled;
+}
+
 /**
  * One MCP Server. Over stdio there is exactly one; over HTTP every session gets its own.
  * `getCwd` returns the HTTP request's project directory. Stdio asks the client roots/list,
@@ -1681,6 +1732,8 @@ function createMcpServer(getCwd?: CwdResolver): Server {
     workerManagedExternally: isWorkerAutostartDisabled(settings),
   });
   const instructions = claudeCodeAlreadyLoadsInstructions(toolInstructions) ? '' : toolInstructions;
+  const memoryBoardConfiguredAtInit = isAntigravityMemoryBoardConfigured(process.env, runtime, antigravityPanelDisabled());
+  const memoryBoardTools = createMemoryBoardTools(startWorkerAfterRefusedConnection);
   const server = new Server(
     {
       name: 'claude-mem',
@@ -1689,6 +1742,7 @@ function createMcpServer(getCwd?: CwdResolver): Server {
     {
       capabilities: {
         tools: {},  // Exposes tools capability (handled by ListToolsRequestSchema and CallToolRequestSchema)
+        ...(memoryBoardConfiguredAtInit ? { resources: {} } : {}),
       },
       ...(instructions ? { instructions } : {}),
     }
@@ -1697,6 +1751,44 @@ function createMcpServer(getCwd?: CwdResolver): Server {
 
   const stdioCwd = getCwd ? null : createStdioCwdResolver({ peer: server, pluginRoot: MCP_PLUGIN_ROOT });
   if (stdioCwd) server.setNotificationHandler(RootsListChangedNotificationSchema, async () => stdioCwd.markRootsStale());
+
+  const isMemoryBoardActive = (currentRuntime: SelectedRuntime = selectRuntime()): boolean =>
+    isAntigravityMemoryBoardEnabled(
+      process.env,
+      currentRuntime,
+      server.getClientCapabilities(),
+      antigravityPanelDisabled(),
+    );
+
+  if (memoryBoardConfiguredAtInit) {
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      if (!isMemoryBoardActive()) {
+        return { resources: [] };
+      }
+      return { resources: [MEMORY_BOARD_RESOURCE_DESCRIPTOR] };
+    });
+
+    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      const uri = request.params.uri;
+      if (uri !== MEMORY_BOARD_RESOURCE_URI) {
+        throw new Error(`Unknown resource URI: ${uri}`);
+      }
+      if (!isMemoryBoardActive()) {
+        throw new Error('Claude-Mem memory board is unavailable for this client or runtime.');
+      }
+      const html = await readMemoryBoardHtml(MCP_PLUGIN_ROOT);
+      return {
+        contents: [
+          {
+            uri: MEMORY_BOARD_RESOURCE_URI,
+            mimeType: MEMORY_BOARD_MIME_TYPE,
+            text: html,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      };
+    });
+  }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const runtime = selectRuntime();
@@ -1710,18 +1802,29 @@ function createMcpServer(getCwd?: CwdResolver): Server {
       ),
       repoIndexTraceEnabled(),
     );
+    const panelTools = isMemoryBoardActive(runtime) ? memoryBoardTools : [];
     return {
-      tools: advertisedTools.map(advertised => {
-        const tool = advertised.name === 'work_state_write' ? workStateWriteForm : advertised;
-        return {
+      tools: [
+        ...advertisedTools.map(advertised => {
+          const tool = advertised.name === 'work_state_write' ? workStateWriteForm : advertised;
+          return {
+            name: tool.name,
+            description: memoryInstructionsEnabled && tool.name === 'search'
+              ? `${tool.description} ${SEARCH_FIRST_HINT}`
+              : tool.description,
+            inputSchema: tool.inputSchema,
+            annotations: tool.annotations
+          };
+        }),
+        ...panelTools.map(tool => ({
           name: tool.name,
-          description: memoryInstructionsEnabled && tool.name === 'search'
-            ? `${tool.description} ${SEARCH_FIRST_HINT}`
-            : tool.description,
+          ...(tool.title ? { title: tool.title } : {}),
+          description: tool.description,
           inputSchema: tool.inputSchema,
-          annotations: tool.annotations
-        };
-      })
+          annotations: tool.annotations,
+          ...(tool._meta ? { _meta: tool._meta } : {}),
+        })),
+      ]
     };
   });
 
@@ -1735,13 +1838,24 @@ function createMcpServer(getCwd?: CwdResolver): Server {
         duration_ms: Date.now() - startedAt,
       });
     };
+    const isMemoryBoardTool = (ANTIGRAVITY_MEMORY_BOARD_TOOL_NAMES as readonly string[]).includes(toolName);
     const tool = toolName === 'work_state_write'
       ? workStateWriteForm
-      : tools.find(t => t.name === toolName);
+      : (isMemoryBoardTool
+        ? memoryBoardTools.find(t => t.name === toolName)
+        : tools.find(t => t.name === toolName));
 
     if (!tool) {
       recordTool('error');
       throw new Error(`Unknown tool: ${toolName}`);
+    }
+
+    if (isMemoryBoardTool && !isMemoryBoardActive()) {
+      recordTool('error');
+      return mcpTextResult(
+        'The Antigravity memory board requires worker runtime and an MCP Apps-capable client (io.modelcontextprotocol/ui).',
+        true,
+      );
     }
 
     if ((WORK_STATE_TOOL_NAMES as readonly string[]).includes(tool.name) && !workStateEnabled()) {

@@ -441,6 +441,8 @@ export interface SettingsDefaults {
   CLAUDE_MEM_AUTO_CLEAR_PERCENT: string;
   CLAUDE_MEM_ENDLESS_MODE_ENABLED: string;
   CLAUDE_MEM_FILE_READ_GATE_ENABLED: string;
+  CLAUDE_MEM_PRE_TOOL_GUARD: string;
+  CLAUDE_MEM_PRE_TOOL_GUARD_TIMEOUT_MS: string;
   CLAUDE_MEM_LINE_ANCHORS_ENABLED: string;
   CLAUDE_MEM_PI_TOOL_HINT_ENABLED: string;
   CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED: string;
@@ -540,6 +542,7 @@ export interface SettingsDefaults {
   //   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
   CLAUDE_MEM_LOCAL_API_TOKEN: string;
   CLAUDE_MEM_LOCAL_MIRROR_ENABLED: string;
+  CLAUDE_MEM_ANTIGRAVITY_PANEL_DISABLED: string;
   // The one non-loopback worker that may receive that token (#6390). EMPTY = none,
   // so the token stays on loopback and nothing changes. It must equal
   // CLAUDE_MEM_WORKER_HOST exactly, or no client sends the token: a token that
@@ -589,6 +592,13 @@ export interface SettingsDefaults {
   CLAUDE_MEM_DECISION_MODEL: string;
   CLAUDE_MEM_DECISION_BASE_URL: string;
   CLAUDE_MEM_DECISION_TIMEOUT_MS: string;
+  CLAUDE_MEM_SANITIZE_PAYLOADS: string;
+  CLAUDE_MEM_WRITE_TRIAGE_RULES: string;
+  CLAUDE_MEM_WRITE_TRIAGE_MODEL: string;
+  CLAUDE_MEM_WRITE_TRIAGE_THRESHOLD: string;
+  CLAUDE_MEM_MEMORY_SUPERSEDE: string;
+  CLAUDE_MEM_MEMORY_SUPERSEDE_THRESHOLD: string;
+  CLAUDE_MEM_MEMORY_SUPERSEDE_MAX_CANDIDATES: string;
   CLAUDE_MEM_WORK_VIEW_AGENT: string;
   CLAUDE_MEM_WORK_VIEW_CLAUDE_MODEL: string;
   CLAUDE_MEM_WORK_VIEW_CLAUDE_EFFORT: string;
@@ -871,6 +881,8 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_AUTO_CLEAR_PERCENT: '40',    // Context window use (1-95) that starts the auto-clear. 40: the maintainer's choice (raised from 33 on 2026-11-17); src/mods/auto-clear/settings.ts keeps the same value
     CLAUDE_MEM_ENDLESS_MODE_ENABLED: 'false', // Claude Code mod (src/mods/endless-mode, in plugin/hooks/hooks-module.js): after a turn, tool calls that have an observation leave the conversation and the observations' timeline rows stand in their place. Off unless set to 'true'. The Wire Gateway's Endless Mode is CLAUDE_MEM_WIRE_GATEWAY_ENDLESS_MODE
     CLAUDE_MEM_FILE_READ_GATE_ENABLED: 'true',  // 'false' = never block a full-file Read; the file's observation timeline is still added as context
+    CLAUDE_MEM_PRE_TOOL_GUARD: 'false',
+    CLAUDE_MEM_PRE_TOOL_GUARD_TIMEOUT_MS: '300',
     CLAUDE_MEM_LINE_ANCHORS_ENABLED: 'false',  // #4943, opt-in: the worker records line anchors in observation metadata and the file-context timeline shows where that code is now (@L123) or "(code changed since)". Only 'true' turns it on
     CLAUDE_MEM_PI_TOOL_HINT_ENABLED: 'false',  // opt-in: inject a bounded allowlisted one-shot <claude-mem-tool-hint> block into Pi's next turn after a rejected tool validation error
     CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED: 'false',
@@ -978,6 +990,7 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_WORKER_HEARTBEAT_STALE_MS: '120000', // A silent worker whose liveness heartbeat is younger than this is slow, not dead (10000-3600000).
     CLAUDE_MEM_LOCAL_API_TOKEN: '', // Local API token. Empty = off. See the declaration above.
     CLAUDE_MEM_LOCAL_MIRROR_ENABLED: 'false', // Opt-in: the server runtime's events also go to the local worker, which spends its own observer tokens on them; off unless 'true'
+    CLAUDE_MEM_ANTIGRAVITY_PANEL_DISABLED: 'false', // Set 'true' in settings.json to hide the Antigravity App MCP memory board panel while keeping hooks and MCP search active
     CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST: '', // The one remote worker that may receive it. Empty = loopback only.
     // claude-mem sign-in funnel state: all empty until the installer's
     // browser-login step writes them.
@@ -1013,6 +1026,13 @@ export class SettingsDefaultsManager {
     CLAUDE_MEM_DECISION_MODEL: '',
     CLAUDE_MEM_DECISION_BASE_URL: '', // Empty = the provider's own endpoint; openai-logprobs needs one
     CLAUDE_MEM_DECISION_TIMEOUT_MS: '5000',
+    CLAUDE_MEM_SANITIZE_PAYLOADS: 'true',
+    CLAUDE_MEM_WRITE_TRIAGE_RULES: 'false',
+    CLAUDE_MEM_WRITE_TRIAGE_MODEL: 'false',
+    CLAUDE_MEM_WRITE_TRIAGE_THRESHOLD: '0.4',
+    CLAUDE_MEM_MEMORY_SUPERSEDE: 'false',
+    CLAUDE_MEM_MEMORY_SUPERSEDE_THRESHOLD: '0.75',
+    CLAUDE_MEM_MEMORY_SUPERSEDE_MAX_CANDIDATES: '5',
     CLAUDE_MEM_WORK_VIEW_AGENT: '', // Which agent runs the My Work refresh: '' follows CLAUDE_MEM_PROVIDER and stays on one agent; claude-code/codex/gemini/opencode pick one; off runs none; all falls through every logged-in agent (#5189)
     CLAUDE_MEM_WORK_VIEW_CLAUDE_MODEL: '', // #5164 — model for every My Work refresh step on Claude Code (an alias like 'haiku'); empty keeps haiku/sonnet per step
     CLAUDE_MEM_WORK_VIEW_CLAUDE_EFFORT: '', // #8040 — effort for My Work refresh steps on Claude Code and its card summaries; empty sends none, except 'low' for summaries on explicit Opus/Sonnet 5.5 and 5.6 model IDs
