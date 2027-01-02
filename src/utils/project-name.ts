@@ -14,6 +14,24 @@ import { matchProjectEnvironment, parseProjectEnvironments, type ProjectEnvironm
 
 const CLAUDE_PROJECT_DIR_ENV = 'CLAUDE_PROJECT_DIR';
 const UNKNOWN_PROJECT_NAME = 'unknown-project';
+export const ANTIGRAVITY_GENERAL_PROJECT = 'antigravity-general';
+const ANTIGRAVITY_BRAIN_SCRATCH_RE = /(?:^|[\\/])(?:\.gemini[\\/])?antigravity(?:-(?:cli|ide))?[\\/]brain[\\/][^\\/]+[\\/]scratch[\\/]?$/i;
+
+/**
+ * Antigravity creates a per-conversation scratch directory under
+ * `<appDataDir>/brain/<uuid>/scratch` whenever a chat has no active workspace.
+ * Mapping those ad-hoc chats to a dedicated general scope avoids polluting a
+ * single generic `scratch` project across unrelated conversations.
+ */
+export function isAntigravityBrainScratchPath(cwd: string | null | undefined): boolean {
+  if (!cwd || typeof cwd !== 'string') return false;
+  return ANTIGRAVITY_BRAIN_SCRATCH_RE.test(cwd.trim());
+}
+
+export function getAntigravityGeneralProjectName(): string {
+  const configured = process.env.CLAUDE_MEM_ANTIGRAVITY_GENERAL_PROJECT?.trim();
+  return configured || ANTIGRAVITY_GENERAL_PROJECT;
+}
 
 /**
  * Resolve the anchor directory for a Claude Code hook payload: prefer
@@ -482,12 +500,27 @@ function remoteProjectKeys(url: string): RemoteProjectKeys | null {
   const primary = slugFromPath(pathPart);
   if (!primary) return null;
 
+  // Older versions stored the key percent-encoded. Keep that key for reads only.
+  const decoded = decodeSlug(primary);
+  if (decoded !== primary) return { primary: decoded, legacy: primary };
+
   // Older versions split scp remotes at the first colon inside the IPv6 host.
   // Keep that key for reads only, using the same path rules as the primary.
   const host = scpFormMatch?.[1];
   if (!host?.includes(':')) return { primary };
   const legacy = slugFromPath(host.slice(host.indexOf(':') + 1) + ':' + pathPart);
   return { primary, legacy };
+}
+
+// Azure DevOps remotes percent-encode spaces and accents in project and repository names.
+function decodeSlug(slug: string): string {
+  // An encoded slash or control character is not a name: leave the slug as it is.
+  if (/%(?:2f|5c|[01][0-9a-f]|7f)/i.test(slug)) return slug;
+  try {
+    return decodeURIComponent(slug);
+  } catch {
+    return slug;
+  }
 }
 
 function slugFromPath(pathPart: string): string | null {
@@ -565,7 +598,11 @@ export function getProjectName(
   if (remote) {
     return remote.primary;
   }
-  const nameSource = repoRoot ?? findMarkerProjectRoot(expanded) ?? expanded;
+  const markerRoot = repoRoot ? null : findMarkerProjectRoot(expanded);
+  if (!repoRoot && !markerRoot && isAntigravityBrainScratchPath(expanded)) {
+    return getAntigravityGeneralProjectName();
+  }
+  const nameSource = repoRoot ?? markerRoot ?? expanded;
   return projectNameFromSource(cwd, nameSource);
 }
 
@@ -748,6 +785,10 @@ export function getPathModeProjectContext(
 /** Path-mode identity: git toplevel (worktrees and submodules composite under their parent), marker root, or cwd. */
 function getPathProjectContext(cwd: string, expandedCwd: string, repoRoot: string | null): ProjectContext {
   const markerRoot = repoRoot ? null : findMarkerProjectRoot(expandedCwd);
+  if (!repoRoot && !markerRoot && isAntigravityBrainScratchPath(expandedCwd)) {
+    const generalProject = getAntigravityGeneralProjectName();
+    return { primary: generalProject, parent: null, isWorktree: false, isSubmodule: false, allProjects: [generalProject], keySource: 'path' };
+  }
   const cwdProjectName = projectNameFromSource(cwd, repoRoot ?? markerRoot ?? expandedCwd);
 
   const checkoutRoot = repoRoot ?? expandedCwd;

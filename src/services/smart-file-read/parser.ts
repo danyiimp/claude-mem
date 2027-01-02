@@ -330,7 +330,7 @@ ${FUNCTION_INITIALIZERS_QUERY}
 (trait_item body: (declaration_list (const_item name: (identifier) @name) @const_def))
 (impl_item body: (declaration_list (const_item name: (identifier) @name) @const_def))
 (macro_definition name: (identifier) @name) @macro_def
-(enum_variant name: (identifier) @name) @variant
+(enum_variant name: (identifier) @name body: (field_declaration_list)? @signature_body) @variant @native_signature
 (mod_item name: (identifier) @name) @namespace_def
 (use_declaration) @imp
 (extern_crate_declaration) @imp
@@ -480,6 +480,7 @@ ${C_NESTED_TYPEDEFS_QUERY}
 (enum_declaration name: (name) @name) @enm
 (anonymous_class body: (_) @signature_body) @anonymous_class @native_signature
 (method_declaration name: (name) @name body: (_)? @signature_body) @method @native_signature
+(property_declaration (property_element name: (variable_name) @name) (property_hook_list) @signature_body) @property @native_signature
 (namespace_use_declaration) @imp
 [(require_expression) (require_once_expression) (include_expression) (include_once_expression)] @imp
 `,
@@ -528,6 +529,7 @@ ${C_NESTED_TYPEDEFS_QUERY}
 (class_declarations (signature name: [(variable) (prefix_id)] @name) @haskell_signature)
 (class_declarations (signature names: (binding_list [(variable) (prefix_id)] @name)) @haskell_signature)
 (class_declarations (function) @haskell_default)
+(declarations (signature name: [(variable) (prefix_id)] @haskell_typed_name) @haskell_type)
 (function name: [(variable) (prefix_id)] @name) @func
 (function (infix operator: (operator) @name)) @func
 (declarations (bind name: [(variable) (prefix_id)] @name) @func)
@@ -567,25 +569,25 @@ ${C_NESTED_TYPEDEFS_QUERY}
 `,
 
   scss: `
-(rule_set (selectors) @name) @func
+(rule_set (selectors) @name (block) @signature_body) @func @native_signature
 (media_statement (block) @signature_body) @cls @native_signature @css_group
 (supports_statement (block) @signature_body) @cls @native_signature @css_group
 (at_rule (block) @signature_body) @cls @native_signature @css_group
 (keyframes_statement (keyframes_name) @name) @cls
 (import_statement) @imp
 [(use_statement) (forward_statement)] @imp
-(mixin_statement name: (identifier) @name) @mixin_def
-(function_statement name: (identifier) @name) @func
+(mixin_statement name: (identifier) @name (block) @signature_body) @mixin_def @native_signature
+(function_statement name: (identifier) @name (block) @signature_body) @func @native_signature
 (include_statement) @imp
 `,
 
   toml: `
-(table (bare_key) @name) @cls
-(table (dotted_key) @name) @cls
-(table (quoted_key) @name) @cls
-(table_array_element (bare_key) @name) @cls
-(table_array_element (dotted_key) @name) @cls
-(table_array_element (quoted_key) @name) @cls
+(table (bare_key) @name "]" @sig_end) @cls
+(table (dotted_key) @name "]" @sig_end) @cls
+(table (quoted_key) @name "]" @sig_end) @cls
+(table_array_element (bare_key) @name "]]" @sig_end) @cls
+(table_array_element (dotted_key) @name "]]" @sig_end) @cls
+(table_array_element (quoted_key) @name "]]" @sig_end) @cls
 `,
 
   yaml: `
@@ -641,6 +643,21 @@ QUERIES.typescript = QUERIES.jsts + `
 (type_assertion (expression) @wrapped_initializer) @initializer_wrapper
 ${functionInitializerBindings('(type_assertion)')}
 `;
+
+// Comments between parameters, by query key. A signature is shown on one line, where
+// a line comment would hide the parameters after it.
+for (const [queryKey, parameterList] of Object.entries({
+  jsts: "formal_parameters", typescript: "formal_parameters", js: "formal_parameters",
+  python: "parameters", go: "parameter_list", rust: "parameters", java: "formal_parameters",
+  c: "parameter_list", cpp: "parameter_list", php: "formal_parameters", scala: "parameters",
+  kotlin: "function_value_parameters", ruby: "method_parameters", lua: "parameters",
+  zig: "parameters", swift: "function_declaration",
+})) {
+  const comment = ["rust", "java", "kotlin"].includes(queryKey) ? "line_comment" : "comment";
+  QUERIES[queryKey] += `(${parameterList} (${comment}) @parameter_comment)\n`;
+}
+QUERIES.kotlin += "(primary_constructor (line_comment) @parameter_comment)\n";
+QUERIES.swift += "(init_declaration (comment) @parameter_comment)\n";
 
 function getQueryKey(language: string): string {
   switch (language) {
@@ -954,7 +971,7 @@ const KIND_MAP: Record<string, CodeSymbol["kind"]> = {
 const CONTAINER_KINDS = new Set(["class", "struct", "impl", "trait", "interface", "namespace"]);
 
 // Languages whose query marks the end of a signature with @sig_end captures.
-const SIGNATURE_END_LANGUAGES = new Set(["python", "ruby", "lua"]);
+const SIGNATURE_END_LANGUAGES = new Set(["python", "ruby", "lua", "toml"]);
 
 // Kinds that own nested symbols only in some languages: a PHP enum holds its
 // methods, and a Haskell function holds its `where`/`let` helpers.
@@ -1292,7 +1309,20 @@ function indexContainers(containers: SymbolContainer[]): (range: RawCapture, exc
   };
 }
 
+/** The source with each line comment between parameters blanked, so columns stay valid. */
+function withoutParameterComments(matches: RawMatch[], lines: string[]): string[] {
+  const blanked = [...lines];
+  for (const { captures } of matches) for (const capture of captures) {
+    if (capture.tag !== "parameter_comment") continue;
+    const row = Buffer.from(blanked[capture.startRow] ?? "");
+    if (!/^(?:\/\/|#|--(?!\[=*\[))/.test(row.subarray(capture.startCol).toString())) continue;
+    blanked[capture.startRow] = row.subarray(0, capture.startCol).toString();
+  }
+  return blanked;
+}
+
 function buildSymbols(matches: RawMatch[], lines: string[], language: string): { symbols: CodeSymbol[]; imports: string[]; ranges: Map<CodeSymbol, RawCapture>; docRows: DocRows } {
+  lines = withoutParameterComments(matches, lines);
   const docRows = indexDocRows(matches, lines, language);
   const symbols: CodeSymbol[] = [];
   const captureKey = (capture: RawCapture) => `${capture.startRow}:${capture.startCol}:${capture.endRow}:${capture.endCol}`;
@@ -1424,7 +1454,9 @@ function buildSymbols(matches: RawMatch[], lines: string[], language: string): {
         // line capped at the 200-char signature budget: a Go `import ( … )`
         // group or an SCSS `@include { … }` is one capture that can span many
         // rows. Keep both ends, because an import's module source comes last.
-        const importText = captureText(lines, cap);
+        let importText = captureText(lines, cap);
+        // Kotlin's grammar puts a comment that follows `import a.*` in the import.
+        if (language === "kotlin") importText = importText.replace(/\s*\/[/*].*/s, "");
         imports.push(importText.length > 200
           ? `${outlinePrefix(importText, 140)} … ${importText.slice(-55).replace(/^[\uDC00-\uDFFF]/, "")}`
           : importText);
@@ -1872,6 +1904,22 @@ function buildSymbols(matches: RawMatch[], lines: string[], language: string): {
         previousAtColumn.set(range.startCol, sym);
       }
     }
+    // `area :: Shape -> Double` right above `area` holds its type, and its comment.
+    const functions = new Map(symbols.filter(sym => sym.kind === "function" && !duplicateAliases.has(sym))
+      .map(sym => [ranges.get(sym)!.startRow, sym]));
+    for (const { captures } of matches) {
+      const type = captures.find(c => c.tag === "haskell_type");
+      const typedName = captures.find(c => c.tag === "haskell_typed_name");
+      if (!type || !typedName || !startsLine(type)) continue;
+      let row = type.endRow + 1;
+      while (row < lines.length && !functions.has(row) && !withoutComments(lines[row])) row++;
+      const implementation = functions.get(row);
+      if (!implementation || ranges.get(implementation)!.startCol !== type.startCol
+        || bareHaskellOperators(implementation.name) !== bareHaskellOperators(captureText(lines, typedName))) continue;
+      implementation.signature = captureText(lines, type);
+      if (implementation.signature.length > 200) implementation.signature = outlinePrefix(implementation.signature, 197) + "...";
+      implementation.jsdoc = findCommentAbove(lines, type.startRow, language, docRows) ?? implementation.jsdoc;
+    }
   }
 
   // The latest containing start is the nearest lexical container, so a nested
@@ -2193,11 +2241,31 @@ function blankExportMacros(content: string): string {
   });
 }
 
+// `class Cache(store: Store) : Store by store {` ends in what the Kotlin grammar
+// reads as a call with a lambda, `store { … }`. Spaces in place of `by store` leave
+// a superclass and a class body. A property (`val x by lazy {`) stays as it is.
+function blankKotlinDelegate(content: string): string {
+  // One pass over the text between `;`, `{` and `}`, as for the export macros.
+  return content.replace(/([^;{}]*)([;{}]|$)/g, (chunk: string, text: string, end: string) => {
+    if (end !== "{" || !/\sby\s/.test(text)) return chunk;
+    // Arguments can hold `val`, `=` and `:`; only the header around them counts.
+    let header = text;
+    for (let depth = 0; depth < 8 && header.includes("("); depth++) header = header.replace(/\([^()]*\)/g, list => " ".repeat(list.length));
+    const delegate = /\sby\s+[\w.]+\s*$/.exec(header);
+    const declaration = [...header.matchAll(/\b(?:class|object)\s+\w/g)].at(-1);
+    if (!delegate || !declaration) return chunk;
+    const supertypes = header.slice(declaration.index, delegate.index);
+    if (!supertypes.includes(":") || /[=()]|\b(?:val|var|fun)\b/.test(supertypes)) return chunk;
+    return text.slice(0, delegate.index)
+      + text.slice(delegate.index).replace(/\S/gu, character => " ".repeat(Buffer.byteLength(character))) + end;
+  });
+}
+
 // The Kotlin grammar predates `fun interface` and reads its body as a lambda. An
 // annotation of the same width parses in its place and leaves every position as it
 // was; names and signatures are read from the original text.
 function sourceForGrammar(content: string, language: string): string {
-  if (language === "kotlin") return content.replace(/\bfun(?=\s+interface\s)/g, "@F_");
+  if (language === "kotlin") return blankKotlinDelegate(content).replace(/\bfun(?=\s+interface\s)/g, "@F_");
   if (language === "c" || language === "cpp") {
     return blankExportMacros(content);
   }
